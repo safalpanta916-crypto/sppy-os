@@ -6,6 +6,8 @@ import type {
   ApiNamedEntry,
   ApiNamingConfig,
   CommandAction,
+  CommandStep,
+  FileOperationType,
   IntelligenceStatus,
   InterpretResponse,
   PersonalMode,
@@ -252,17 +254,40 @@ function createGeminiClient(apiKey: string) {
 
 function stripWakePrefix(text: string, assistantName: string): string {
   const escaped = assistantName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`^(?:hey\\s+|ok\\s+|hello\\s+)?${escaped}[,\\s:]+`, 'i');
+  const pattern = new RegExp(`^(?:hey\\s+|ok\\s+|hello\\s+|hi\\s+)?${escaped}[,\\s:]+`, 'i');
   return text.replace(pattern, '').trim();
+}
+
+function mapBrowserName(raw: string): PreferredBrowser {
+  const lower = raw.toLowerCase();
+  if (lower.includes('chrome')) return 'chrome';
+  if (lower.includes('arc')) return 'arc';
+  if (lower.includes('firefox')) return 'firefox';
+  if (lower.includes('brave')) return 'brave';
+  return 'safari';
+}
+
+function normalizeFolderAlias(raw: string): string | null {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'downloads' || lower === 'my downloads') return 'downloads';
+  if (lower === 'desktop' || lower === 'my desktop') return 'desktop';
+  if (lower === 'documents' || lower === 'my documents') return 'documents';
+  if (lower === 'projects' || lower === 'my projects') return 'projects';
+  if (lower.includes('sppyntex') || lower === 'sppy' || lower === 'my project') {
+    return 'sppyntex_workspace';
+  }
+  return null;
 }
 
 export function routeDirectCommand(
   rawText: string,
   operatorName: string,
   assistantName: string,
+  preferredBrowser: PreferredBrowser = 'safari',
+  customApps: Array<{ id: string; label: string; macApp: string }> = [],
 ): InterpretResponse | null {
   const cfg = getIntelligenceConfig();
-  const clean = stripWakePrefix(rawText.trim(), assistantName);
+  const clean = stripWakePrefix(rawText.trim(), assistantName).replace(/[.?!]+$/, '').trim();
   const lower = clean.toLowerCase();
 
   // Time / Date queries
@@ -288,10 +313,14 @@ export function routeDirectCommand(
     };
   }
 
-  // System status
-  if (/\b(status of my system|system status|system health|diagnostics|telemetry)\b/.test(lower)) {
+  // System status / battery / storage / network / configured apps
+  if (
+    /\b(status of my system|system status|system health|diagnostics|telemetry|battery|storage|disk space|ram usage|memory usage|cpu usage|network status|configured apps|allowed apps)\b/.test(
+      lower,
+    )
+  ) {
     return {
-      reply: `Pulling live system telemetry for you now, ${operatorName}.`,
+      reply: `Checking live system diagnostics for you now, ${operatorName}.`,
       action: {
         intent: 'system.status',
         parameters: {},
@@ -366,6 +395,76 @@ export function routeDirectCommand(
     };
   }
 
+  // Multi-step: "open Safari and search for cybersecurity news"
+  const browserAndSearch = clean.match(
+    /^(?:can you\s+|please\s+)?(?:open|launch|start|use)\s+(safari|google\s+chrome|chrome|arc|firefox|brave)\s+and\s+(?:search(?:\s+google)?(?:\s+for)?|look up|google)\s+(.+)$/i,
+  );
+  if (browserAndSearch && browserAndSearch[1] && browserAndSearch[2]) {
+    const browserId = mapBrowserName(browserAndSearch[1]);
+    const query = browserAndSearch[2].trim();
+    const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+    const steps: CommandStep[] = [
+      ...(browserId === 'safari' || browserId === 'chrome' || browserId === 'arc'
+        ? [
+            {
+              intent: 'application.launch' as const,
+              parameters: { application: browserId },
+              requiresConfirmation: false,
+            },
+          ]
+        : []),
+      {
+        intent: 'browser.web_search',
+        parameters: {
+          query,
+          url: searchUrl,
+          preferredBrowser: browserId,
+        },
+        requiresConfirmation: false,
+      },
+    ];
+    return {
+      reply: `Opening ${browserId} and searching Google for "${query}", ${operatorName}.`,
+      action: {
+        intent: 'browser.web_search',
+        parameters: {
+          query,
+          url: searchUrl,
+          preferredBrowser: browserId,
+        },
+        requiresConfirmation: false,
+        steps,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
+  // Multi-step: "open Safari and go to github.com"
+  const browserAndUrl = clean.match(
+    /^(?:can you\s+|please\s+)?(?:open|launch|start|use)\s+(safari|google\s+chrome|chrome|arc|firefox|brave)\s+and\s+(?:open|go to|navigate to|visit)\s+(https?:\/\/\S+|[a-z0-9.-]+\.[a-z]{2,}(?:\/\S*)?)$/i,
+  );
+  if (browserAndUrl && browserAndUrl[1] && browserAndUrl[2]) {
+    const browserId = mapBrowserName(browserAndUrl[1]);
+    const rawDest = browserAndUrl[2].trim();
+    const targetUrl = /^https?:\/\//i.test(rawDest) ? rawDest : `https://${rawDest}`;
+    return {
+      reply: `Opening ${targetUrl} in ${browserId}, ${operatorName}.`,
+      action: {
+        intent: 'browser.open_url',
+        parameters: {
+          url: targetUrl,
+          preferredBrowser: browserId,
+        },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
   // YouTube search & play
   const ytPlayMatch =
     lower.match(
@@ -376,7 +475,10 @@ export function routeDirectCommand(
 
   if (ytPlayMatch && ytPlayMatch[1]) {
     const query = clean
-      .replace(/^.*?(?:youtube(?:\s+and\s+(?:play|search(?:\s+for)?|find|watch))?|play|watch|search\s+youtube(?:\s+for)?)\s+/i, '')
+      .replace(
+        /^.*?(?:youtube(?:\s+and\s+(?:play|search(?:\s+for)?|find|watch))?|play|watch|search\s+youtube(?:\s+for)?)\s+/i,
+        '',
+      )
       .replace(/\s+on\s+youtube$/i, '')
       .trim();
     const wantsPlayback = /\b(play|watch)\b/i.test(lower);
@@ -388,6 +490,7 @@ export function routeDirectCommand(
           query,
           url: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
           requiresPlayback: wantsPlayback,
+          preferredBrowser,
         },
         requiresConfirmation: false,
       },
@@ -397,12 +500,12 @@ export function routeDirectCommand(
     };
   }
 
-  if (/^(open|launch)\s+youtube$/i.test(lower)) {
+  if (/^(?:can you\s+)?(?:open|launch|go to)\s+youtube$/i.test(lower)) {
     return {
-      reply: `Preparing YouTube access, ${operatorName}.`,
+      reply: `Opening YouTube, ${operatorName}.`,
       action: {
         intent: 'browser.open_url',
-        parameters: { url: 'https://www.youtube.com/' },
+        parameters: { url: 'https://www.youtube.com/', preferredBrowser },
         requiresConfirmation: false,
       },
       engineSource: 'direct-router',
@@ -411,17 +514,149 @@ export function routeDirectCommand(
     };
   }
 
-  // Google / web search
+  // Natural Google search expressions ("I need to search something on Google" or "search Google for ...")
+  if (/^(?:i need to\s+)?search\s+(?:something\s+)?on\s+google$/i.test(lower)) {
+    return {
+      reply: `Opening Google Search in ${preferredBrowser}, ${operatorName}. Tell me what you'd like to search for anytime.`,
+      action: {
+        intent: 'browser.open_url',
+        parameters: { url: 'https://www.google.com/', preferredBrowser },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
   const webSearchMatch = lower.match(/^(?:search|google|look up)(?:\s+google)?\s+(?:for\s+)?(.+)$/i);
   if (webSearchMatch && webSearchMatch[1]) {
-    const query = clean.replace(/^(?:search|google|look up)(?:\s+google)?\s+(?:for\s+)?/i, '').trim();
+    const query = clean
+      .replace(/^(?:search|google|look up)(?:\s+google)?\s+(?:for\s+)?/i, '')
+      .trim();
     return {
-      reply: `Searching for "${query}", ${operatorName}.`,
+      reply: `Searching Google for "${query}", ${operatorName}.`,
       action: {
         intent: 'browser.web_search',
         parameters: {
           query,
           url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+          preferredBrowser,
+        },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
+  // Controlled Folder & File operations
+  const openFolderMatch = clean.match(
+    /^(?:can you\s+|please\s+)?(?:open|show)\s+(downloads|my downloads|desktop|my desktop|documents|my documents|projects|my projects)(?:\s+(?:folder|directory))?(?:\s+in\s+(finder|vs\s?code|visual studio code|terminal))?$/i,
+  );
+  if (openFolderMatch && openFolderMatch[1]) {
+    const rootId = normalizeFolderAlias(openFolderMatch[1]) || 'downloads';
+    const rawApp = (openFolderMatch[2] || 'finder').toLowerCase();
+    const openWith = rawApp.includes('code')
+      ? 'vscode'
+      : rawApp.includes('terminal')
+        ? 'terminal'
+        : 'finder';
+    return {
+      reply: `Opening your ${rootId} folder in ${openWith === 'vscode' ? 'VS Code' : openWith === 'terminal' ? 'Terminal' : 'Finder'}, ${operatorName}.`,
+      action: {
+        intent: 'file.operation',
+        parameters: {
+          fileOperation: 'open_folder',
+          targetPath: rootId,
+          openWith,
+        },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
+  const openProjectMatch = clean.match(
+    /^(?:can you\s+|please\s+)?open\s+(?:my\s+)?(?:sppyntex|sppy)(?:\s+project|\s+workspace)?(?:\s+in\s+(vs\s?code|visual studio code|finder|terminal))?$/i,
+  );
+  if (openProjectMatch) {
+    const rawApp = (openProjectMatch[1] || 'vscode').toLowerCase();
+    const openWith = rawApp.includes('finder')
+      ? 'finder'
+      : rawApp.includes('terminal')
+        ? 'terminal'
+        : 'vscode';
+    if (openWith === 'vscode') {
+      return {
+        reply: `Opening your SPPyntex project in VS Code, ${operatorName}.`,
+        action: {
+          intent: 'application.launch',
+          parameters: { application: 'sppyntex_workspace' },
+          requiresConfirmation: false,
+        },
+        engineSource: 'direct-router',
+        provider: cfg.provider,
+        model: cfg.model,
+      };
+    }
+    return {
+      reply: `Opening your SPPyntex project in ${openWith === 'finder' ? 'Finder' : 'Terminal'}, ${operatorName}.`,
+      action: {
+        intent: 'file.operation',
+        parameters: {
+          fileOperation: 'open_folder',
+          targetPath: 'sppyntex_workspace',
+          openWith,
+        },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
+  const locateFileMatch = clean.match(
+    /^(?:find|locate|search for)\s+(?:file\s+|files\s+|folder\s+)?["']?([^"']+?)["']?(?:\s+in\s+(downloads|desktop|documents|projects|sppy))?$/i,
+  );
+  if (locateFileMatch && locateFileMatch[1] && !/\b(youtube|google|web)\b/i.test(lower)) {
+    const query = locateFileMatch[1].trim();
+    const directory = locateFileMatch[2] ? normalizeFolderAlias(locateFileMatch[2]) || undefined : undefined;
+    return {
+      reply: `Searching approved Mac directories for "${query}", ${operatorName}.`,
+      action: {
+        intent: 'file.operation',
+        parameters: {
+          fileOperation: 'locate_files',
+          query,
+          directory,
+        },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
+  const createFolderMatch = clean.match(
+    /^(?:create|make)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:named\s+|called\s+)?["']?([a-zA-Z0-9._ -]{1,60})["']?\s+in\s+(downloads|desktop|documents|projects)$/i,
+  );
+  if (createFolderMatch && createFolderMatch[1] && createFolderMatch[2]) {
+    const folderName = createFolderMatch[1].trim();
+    const rootName = createFolderMatch[2].trim();
+    const capitalizedRoot = rootName.charAt(0).toUpperCase() + rootName.slice(1).toLowerCase();
+    return {
+      reply: `Ready to create folder "${folderName}" inside ~/${capitalizedRoot}, ${operatorName}.`,
+      action: {
+        intent: 'file.operation',
+        parameters: {
+          fileOperation: 'create_folder',
+          targetPath: `~/${capitalizedRoot}/${folderName}`,
         },
         requiresConfirmation: false,
       },
@@ -437,7 +672,7 @@ export function routeDirectCommand(
       reply: `Opening SPPyntex Security, ${operatorName}.`,
       action: {
         intent: 'browser.open_url',
-        parameters: { url: 'https://sppyntexsecurity.netlify.app/' },
+        parameters: { url: 'https://sppyntexsecurity.netlify.app/', preferredBrowser },
         requiresConfirmation: false,
       },
       engineSource: 'direct-router',
@@ -450,7 +685,7 @@ export function routeDirectCommand(
       reply: `Opening the SPPyntex Cyber Attack Simulator, ${operatorName}.`,
       action: {
         intent: 'browser.open_url',
-        parameters: { url: 'https://sppyntex.netlify.app/' },
+        parameters: { url: 'https://sppyntex.netlify.app/', preferredBrowser },
         requiresConfirmation: false,
       },
       engineSource: 'direct-router',
@@ -463,7 +698,7 @@ export function routeDirectCommand(
       reply: `Opening the official SPPyntex portal, ${operatorName}.`,
       action: {
         intent: 'browser.open_url',
-        parameters: { url: 'https://sppyntex.vercel.app/' },
+        parameters: { url: 'https://sppyntex.vercel.app/', preferredBrowser },
         requiresConfirmation: false,
       },
       engineSource: 'direct-router',
@@ -476,7 +711,7 @@ export function routeDirectCommand(
       reply: `Opening your GitHub profile, ${operatorName}.`,
       action: {
         intent: 'browser.open_url',
-        parameters: { url: 'https://github.com/safalpanta916-crypto' },
+        parameters: { url: 'https://github.com/safalpanta916-crypto', preferredBrowser },
         requiresConfirmation: false,
       },
       engineSource: 'direct-router',
@@ -489,7 +724,7 @@ export function routeDirectCommand(
       reply: `Opening your LinkedIn profile, ${operatorName}.`,
       action: {
         intent: 'browser.open_url',
-        parameters: { url: 'https://www.linkedin.com/in/safal-panta-a69958415/' },
+        parameters: { url: 'https://www.linkedin.com/in/safal-panta-a69958415/', preferredBrowser },
         requiresConfirmation: false,
       },
       engineSource: 'direct-router',
@@ -498,23 +733,60 @@ export function routeDirectCommand(
     };
   }
 
-  // Application launching
+  // Natural browser launch ("Can you launch my browser?")
+  if (/^(?:can you\s+|please\s+)?(?:open|launch|start|get)\s+(?:my\s+)?browser(?:\s+running)?$/i.test(lower)) {
+    const browserApp =
+      preferredBrowser === 'chrome' || preferredBrowser === 'arc' || preferredBrowser === 'safari'
+        ? preferredBrowser
+        : 'safari';
+    return {
+      reply: `Launching your configured browser (${browserApp}), ${operatorName}.`,
+      action: {
+        intent: 'application.launch',
+        parameters: { application: browserApp },
+        requiresConfirmation: false,
+      },
+      engineSource: 'direct-router',
+      provider: cfg.provider,
+      model: cfg.model,
+    };
+  }
+
+  // Application launching (natural phrasing: "open X", "can you launch X", "get Safari running")
   const appAliases: Array<{ id: string; patterns: RegExp[]; label: string }> = [
     { id: 'vscode', patterns: [/\b(vs\s?code|visual studio code|code editor)\b/], label: 'VS Code' },
     { id: 'terminal', patterns: [/\b(terminal|shell|iterm)\b/], label: 'Terminal' },
     { id: 'finder', patterns: [/\b(finder|files)\b/], label: 'Finder' },
     { id: 'safari', patterns: [/\b(safari)\b/], label: 'Safari' },
     { id: 'chrome', patterns: [/\b(chrome|google chrome)\b/], label: 'Google Chrome' },
-    { id: 'arc', patterns: [/\b(arc browser|open arc|launch arc)\b/], label: 'Arc' },
-    { id: 'notes', patterns: [/\b(notes app|apple notes|open notes)\b/], label: 'Notes' },
+    { id: 'arc', patterns: [/\b(arc browser|arc)\b/], label: 'Arc' },
+    {
+      id: 'system_settings',
+      patterns: [/\b(system settings|system preferences|mac settings|mac preferences)\b/],
+      label: 'System Settings',
+    },
+    { id: 'calendar', patterns: [/\b(calendar|apple calendar)\b/], label: 'Calendar' },
+    { id: 'notes', patterns: [/\b(notes app|apple notes|\bnotes\b)\b/], label: 'Notes' },
     {
       id: 'sppyntex_workspace',
       patterns: [/\b(sppyntex project|my sppyntex project|workspace folder)\b/],
       label: 'SPPyntex Project',
     },
+    ...customApps.map((c) => ({
+      id: c.id,
+      patterns: [
+        new RegExp(`\\b${c.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').toLowerCase()}\\b`),
+        new RegExp(`\\b${c.macApp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').toLowerCase()}\\b`),
+      ],
+      label: c.label,
+    })),
   ];
 
-  if (/^(open|launch|start|run)\b/.test(lower)) {
+  const isLaunchIntent =
+    /^(?:can you\s+|please\s+|could you\s+)?(?:open|launch|start|run|get)\b/.test(lower) ||
+    /\b(?:running|open)\s*$/.test(lower);
+
+  if (isLaunchIntent) {
     for (const app of appAliases) {
       if (app.patterns.some((p) => p.test(lower))) {
         return {
@@ -543,9 +815,17 @@ export async function interpretNaturalCommand(input: {
   assistantName: string;
   preferredBrowser: PreferredBrowser;
   companionConnected: boolean;
+  customApps?: Array<{ id: string; label: string; macApp: string }>;
   history: Array<{ role: 'operator' | 'assistant'; text: string }>;
 }): Promise<InterpretResponse> {
-  const direct = routeDirectCommand(input.message, input.operatorName, input.assistantName);
+  const customApps = Array.isArray(input.customApps) ? input.customApps : [];
+  const direct = routeDirectCommand(
+    input.message,
+    input.operatorName,
+    input.assistantName,
+    input.preferredBrowser,
+    customApps,
+  );
   if (direct) {
     return direct;
   }
@@ -571,7 +851,10 @@ export async function interpretNaturalCommand(input: {
   }
 
   const ai = createGeminiClient(cfg.apiKey);
-  const allowedAppList = APPROVED_APPLICATIONS.map((a) => `${a.id} (${a.label})`).join(', ');
+  const allowedAppList = [
+    ...APPROVED_APPLICATIONS.map((a) => `${a.id} (${a.label})`),
+    ...customApps.map((c) => `${c.id} (${c.label})`),
+  ].join(', ');
   const ecosystemList = SPPYNTEX_ECOSYSTEM.map((e) => `${e.name}: ${e.url}`).join('\n');
 
   const systemInstruction = `You are ${input.assistantName}, the Personal Intelligence voice and command interface inside SPPY-OS, designed and developed by Safal Panta (Founder of SPPyntex).
@@ -579,28 +862,31 @@ Never refer to yourself as an "AI", "AI Assistant", or "AI Chatbot". Speak conci
 Keep spoken replies natural, crisp, and usually under 3 sentences unless explaining a technical concept in detail.
 
 Classify the operator's input into a structured command intent from this strict registry:
-- "conversation.reply": answering questions, explaining technical topics (e.g. DNS, networking, coding), or natural dialogue.
+- "conversation.reply": answering questions, explaining technical topics, or natural dialogue.
 - "application.launch": launching an approved macOS app. Must choose application from: ${allowedAppList}.
 - "browser.open_url": opening an https:// website (e.g. GitHub, SPPyntex portals, YouTube home).
 - "browser.youtube_search": searching or playing content on YouTube. Extract clean search query and set requiresPlayback=true if the user asks to play/watch.
 - "browser.web_search": searching the web via Google. Extract clean search query.
+- "file.operation": controlled Mac file/folder operation inside approved directories (downloads, desktop, documents, projects, sppyntex_workspace). Choose fileOperation from: open_folder, open_file, locate_files, create_folder, create_text_file, read_file. Always set requiresConfirmation=true for read_file or create_text_file.
 - "mode.switch": switching SPPY-OS mode to one of: developer, cybersecurity, focus, research, personal.
-- "system.status": checking CPU/RAM/battery/companion status.
+- "system.status": checking CPU/RAM/storage/battery/network/companion/configured apps status.
 - "system.time": checking current time or date.
 - "security.lookup": running a DNS, IP, or domain inspection in the Security Toolbox.
 - "workflow.close": returning to the main Command Deck.
+
+For multi-step requests (such as "open Safari and search for cybersecurity news"), populate the optional "steps" array with up to 3 ordered sub-actions (each specifying intent, application/query/url/preferredBrowser/fileOperation/targetPath).
 
 Official SPPyntex ecosystem URLs:
 ${ecosystemList}
 
 Voice & Audio Configuration Facts:
 - SPPY-OS speech synthesis uses the browser-native Web Speech API (window.speechSynthesis).
-- There is NO SYTH_VOICE_ID environment variable and audio is NOT locked to core firmware. Never claim audio is locked or ask the operator to edit SYTH_VOICE_ID.
-- If asked about changing voice, male/female profiles, speed, pitch, or improving voice quality, direct the operator to Voice Settings (accessible from the Command Deck Voice Settings button or Settings & About -> Voice Settings) to preview verified system voices, filter by gender, adjust speed/pitch, and save or restore defaults.
+- There is NO SYTH_VOICE_ID environment variable and audio is NOT locked to core firmware.
+- Direct any voice customization requests to Voice Settings (Command Deck Voice Settings button or Settings & System Identity -> Voice Settings).
 
 Operator preferred browser: ${input.preferredBrowser}.
 Local macOS companion connected: ${input.companionConnected ? 'yes' : 'no'}.
-If the user asks to launch a macOS app and the local companion is disconnected, still return intent "application.launch" and politely mention that the local companion must be connected on their Mac.`;
+If the user asks to perform a local macOS action and the local companion is disconnected, still return the structured intent and politely note that the local companion must be connected on their Mac.`;
 
   const recentContext = input.history
     .slice(-6)
@@ -627,7 +913,7 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
           intent: {
             type: Type.STRING,
             description:
-              'One of: conversation.reply, application.launch, browser.open_url, browser.youtube_search, browser.web_search, mode.switch, system.status, system.time, security.lookup, workflow.close',
+              'One of: conversation.reply, application.launch, browser.open_url, browser.youtube_search, browser.web_search, file.operation, mode.switch, system.status, system.time, security.lookup, workflow.close',
           },
           application: {
             type: Type.STRING,
@@ -639,7 +925,31 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
           },
           query: {
             type: Type.STRING,
-            description: 'Search query if intent is browser.youtube_search or browser.web_search',
+            description: 'Search query for browser.youtube_search, browser.web_search, or file locate_files',
+          },
+          preferredBrowser: {
+            type: Type.STRING,
+            description: 'Optional browser override: safari, chrome, arc, firefox, brave',
+          },
+          fileOperation: {
+            type: Type.STRING,
+            description: 'One of: open_folder, open_file, locate_files, create_folder, create_text_file, read_file',
+          },
+          targetPath: {
+            type: Type.STRING,
+            description: 'Approved directory alias (downloads, desktop, documents, projects, sppyntex_workspace) or ~/... path',
+          },
+          directory: {
+            type: Type.STRING,
+            description: 'Optional directory hint for locate_files',
+          },
+          openWith: {
+            type: Type.STRING,
+            description: 'finder, vscode, terminal, or default',
+          },
+          content: {
+            type: Type.STRING,
+            description: 'Text content when fileOperation is create_text_file',
           },
           mode: {
             type: Type.STRING,
@@ -659,7 +969,27 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
           },
           requiresConfirmation: {
             type: Type.BOOLEAN,
-            description: 'True only for sensitive desktop actions like launching Terminal',
+            description: 'True for sensitive actions like Terminal, reading files, or writing files',
+          },
+          steps: {
+            type: Type.ARRAY,
+            description: 'Optional sequence of up to 3 sub-actions for multi-step commands',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                intent: { type: Type.STRING },
+                application: { type: Type.STRING },
+                url: { type: Type.STRING },
+                query: { type: Type.STRING },
+                preferredBrowser: { type: Type.STRING },
+                fileOperation: { type: Type.STRING },
+                targetPath: { type: Type.STRING },
+                openWith: { type: Type.STRING },
+                requiresPlayback: { type: Type.BOOLEAN },
+                requiresConfirmation: { type: Type.BOOLEAN },
+              },
+              required: ['intent'],
+            },
           },
         },
         required: ['reply', 'intent'],
@@ -674,11 +1004,29 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
     application?: string;
     url?: string;
     query?: string;
+    preferredBrowser?: PreferredBrowser;
+    fileOperation?: FileOperationType;
+    targetPath?: string;
+    directory?: string;
+    openWith?: 'finder' | 'vscode' | 'terminal' | 'default';
+    content?: string;
     mode?: PersonalMode;
     domain?: string;
     lookupType?: 'dns' | 'ip' | 'domain';
     requiresPlayback?: boolean;
     requiresConfirmation?: boolean;
+    steps?: Array<{
+      intent?: CommandStep['intent'];
+      application?: string;
+      url?: string;
+      query?: string;
+      preferredBrowser?: PreferredBrowser;
+      fileOperation?: FileOperationType;
+      targetPath?: string;
+      openWith?: 'finder' | 'vscode' | 'terminal' | 'default';
+      requiresPlayback?: boolean;
+      requiresConfirmation?: boolean;
+    }>;
   };
 
   const validIntents: CommandAction['intent'][] = [
@@ -687,6 +1035,7 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
     'browser.open_url',
     'browser.youtube_search',
     'browser.web_search',
+    'file.operation',
     'mode.switch',
     'system.status',
     'system.time',
@@ -698,15 +1047,56 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
     ? (parsed.intent as CommandAction['intent'])
     : 'conversation.reply';
 
-  let safeUrl = parsed.url;
-  if (safeUrl && !/^https:\/\//i.test(safeUrl)) {
-    safeUrl = undefined;
-  }
-  if (intent === 'browser.youtube_search' && parsed.query) {
-    safeUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(parsed.query)}`;
-  } else if (intent === 'browser.web_search' && parsed.query) {
-    safeUrl = `https://www.google.com/search?q=${encodeURIComponent(parsed.query)}`;
-  }
+  const sanitizeUrl = (u?: string, i?: CommandAction['intent'], q?: string) => {
+    let safe = u && /^https:\/\//i.test(u) ? u : undefined;
+    if (i === 'browser.youtube_search' && q) {
+      safe = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+    } else if (i === 'browser.web_search' && q) {
+      safe = `https://www.google.com/search?q=${encodeURIComponent(q)}`;
+    }
+    return safe;
+  };
+
+  const safeUrl = sanitizeUrl(parsed.url, intent, parsed.query);
+
+  const sanitizedSteps: CommandStep[] | undefined = Array.isArray(parsed.steps)
+    ? parsed.steps
+        .slice(0, 3)
+        .filter((s) => {
+          const stepIntent = s?.intent as string | undefined;
+          return (
+            Boolean(stepIntent) &&
+            stepIntent !== 'conversation.reply' &&
+            validIntents.includes(stepIntent as CommandAction['intent'])
+          );
+        })
+        .map((s) => {
+          const stepIntent = s.intent as CommandStep['intent'];
+          return {
+            intent: stepIntent,
+            parameters: {
+              application: s.application,
+              url: sanitizeUrl(s.url, stepIntent, s.query),
+              query: s.query,
+              preferredBrowser: s.preferredBrowser,
+              fileOperation: s.fileOperation,
+              targetPath: s.targetPath,
+              openWith: s.openWith,
+              requiresPlayback: Boolean(s.requiresPlayback),
+            },
+            requiresConfirmation:
+              Boolean(s.requiresConfirmation) ||
+              s.fileOperation === 'read_file' ||
+              s.fileOperation === 'create_text_file',
+          };
+        })
+    : undefined;
+
+  const mustConfirm =
+    Boolean(parsed.requiresConfirmation) ||
+    parsed.fileOperation === 'read_file' ||
+    parsed.fileOperation === 'create_text_file' ||
+    parsed.application === 'terminal';
 
   return {
     reply: parsed.reply || 'Command processed.',
@@ -716,12 +1106,19 @@ If the user asks to launch a macOS app and the local companion is disconnected, 
         application: parsed.application,
         url: safeUrl,
         query: parsed.query,
+        preferredBrowser: parsed.preferredBrowser,
+        fileOperation: parsed.fileOperation,
+        targetPath: parsed.targetPath,
+        directory: parsed.directory,
+        openWith: parsed.openWith,
+        content: parsed.content,
         mode: parsed.mode,
         domain: parsed.domain,
         lookupType: parsed.lookupType,
         requiresPlayback: Boolean(parsed.requiresPlayback),
       },
-      requiresConfirmation: Boolean(parsed.requiresConfirmation),
+      requiresConfirmation: mustConfirm,
+      steps: sanitizedSteps && sanitizedSteps.length > 0 ? sanitizedSteps : undefined,
     },
     engineSource: 'intelligence-core',
     provider: cfg.provider,

@@ -110,6 +110,20 @@ export const APPROVED_APPLICATIONS: ApprovedApplication[] = [
     description: 'Modern workspace browser',
   },
   {
+    id: 'system_settings',
+    label: 'System Settings',
+    category: 'system',
+    macAppName: 'System Settings',
+    description: 'macOS system preferences and privacy settings',
+  },
+  {
+    id: 'calendar',
+    label: 'Calendar',
+    category: 'productivity',
+    macAppName: 'Calendar',
+    description: 'macOS schedule and calendar',
+  },
+  {
     id: 'notes',
     label: 'Notes',
     category: 'productivity',

@@ -1,15 +1,21 @@
 import { useState } from 'react';
 import {
   Check,
+  Cloud,
   Download,
+  Laptop,
+  RefreshCw,
   RotateCcw,
   Trash2,
 } from 'lucide-react';
 import { APPROVED_APPLICATIONS, OWNER_CREDITS } from '../shared/ecosystem';
 import type {
+  ActivityEvent,
+  CompanionStatus,
   ConversationEntry,
   IntelligenceStatus,
   PreferredBrowser,
+  SppyView,
   UserPreferences,
 } from '../shared/types';
 import { VoiceSettingsPanel } from './VoiceSettingsPanel';
@@ -17,8 +23,12 @@ import { VoiceSettingsPanel } from './VoiceSettingsPanel';
 interface SettingsViewProps {
   preferences: UserPreferences;
   intelligenceStatus: IntelligenceStatus;
+  companion: CompanionStatus;
+  activityLog: ActivityEvent[];
   conversation: ConversationEntry[];
   onUpdatePreferences: (next: UserPreferences) => void;
+  onRefreshCompanion: () => Promise<void>;
+  onSwitchView: (view: SppyView) => void;
   onClearHistory: () => void;
   onResetSystem: () => void;
 }
@@ -26,8 +36,12 @@ interface SettingsViewProps {
 export function SettingsView({
   preferences,
   intelligenceStatus,
+  companion,
+  activityLog,
   conversation,
   onUpdatePreferences,
+  onRefreshCompanion,
+  onSwitchView,
   onClearHistory,
   onResetSystem,
 }: SettingsViewProps) {
@@ -41,6 +55,8 @@ export function SettingsView({
 
   const [confirmReset, setConfirmReset] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connResult, setConnResult] = useState<string | null>(null);
 
   const update = (patch: Partial<UserPreferences>) => {
     onUpdatePreferences({ ...preferences, ...patch });
@@ -56,6 +72,20 @@ export function SettingsView({
     update({ launcherApps: next });
   };
 
+  const handleCompanionTest = async () => {
+    setTestingConn(true);
+    setConnResult(null);
+    await onRefreshCompanion();
+    setTestingConn(false);
+    setConnResult(
+      companion.connected
+        ? companion.authenticated
+          ? `Connected to ${companion.hostname} (Companion v${companion.version || '1.2.0'})`
+          : 'Companion reachable on 127.0.0.1:4848 — pairing token needed.'
+        : 'Local companion unreachable on 127.0.0.1:4848.',
+    );
+  };
+
   const exportHistory = () => {
     const blob = new Blob([JSON.stringify(conversation, null, 2)], {
       type: 'application/json',
@@ -68,13 +98,22 @@ export function SettingsView({
     URL.revokeObjectURL(url);
   };
 
+  const allowedAppsList = [
+    ...APPROVED_APPLICATIONS.map((a) => a.label),
+    ...(companion.customApps || []).map((c) => c.label),
+  ];
+
+  const recentAutomation = activityLog
+    .filter((ev) => ev.category === 'launch' || ev.category === 'automation' || ev.category === 'permission')
+    .slice(0, 4);
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between border-b border-emerald-500/15 pb-4">
         <div>
           <h1 className="font-display text-2xl font-semibold">Settings &amp; System Identity</h1>
           <p className="text-sm text-slate-400">
-            Configure operator identity, voice synthesis, launcher allowlist, privacy controls, and ownership details.
+            Configure operator identity, voice synthesis, Local Companion connection, launcher allowlist, privacy controls, and ownership details.
           </p>
         </div>
         {savedToast && (
@@ -84,6 +123,112 @@ export function SettingsView({
           </span>
         )}
       </div>
+
+      {/* Local Companion Overview inside Settings */}
+      <section className={`${cardCls} p-6 space-y-4`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-emerald-500/12 pb-4">
+          <div className="flex items-center gap-3">
+            <Laptop className="h-5 w-5 text-emerald-400" />
+            <div>
+              <h2 className="font-display text-lg font-semibold">Local Companion (MacBook Bridge)</h2>
+              <p className="text-xs text-slate-400">
+                Distinguishes local macOS automation (127.0.0.1:4848) from Vercel cloud command intelligence.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={testingConn}
+              onClick={() => void handleCompanionTest()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/25 text-xs font-medium text-emerald-300 hover:bg-emerald-500/10"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${testingConn ? 'animate-spin' : ''}`} />
+              Connection Test / Reconnect
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchView('companion')}
+              className="px-3.5 py-2 rounded-lg bg-emerald-500 text-[#05110B] text-xs font-semibold hover:bg-emerald-400"
+            >
+              Open Companion Panel
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div className={`${subCls} p-4 space-y-1.5`}>
+            <p className="text-slate-400 font-medium">Connection &amp; Mac System</p>
+            <p>
+              Status:{' '}
+              <strong className={companion.connected && companion.authenticated ? 'text-emerald-400' : 'text-amber-300'}>
+                {companion.connected && companion.authenticated
+                  ? 'Connected & Paired'
+                  : companion.connected
+                    ? 'Connected (Token Required)'
+                    : 'Disconnected'}
+              </strong>
+            </p>
+            <p>Version: <span className="font-mono">{companion.version ? `v${companion.version}` : '—'}</span></p>
+            <p>
+              Mac Host:{' '}
+              <span className="font-mono">
+                {companion.hostname ? `${companion.hostname} (${companion.platform})` : 'Unavailable'}
+              </span>
+            </p>
+            <p>
+              Last Success:{' '}
+              <span className="text-emerald-300">
+                {companion.lastSuccess ? companion.lastSuccess.title : 'None yet'}
+              </span>
+            </p>
+          </div>
+
+          <div className={`${subCls} p-4 space-y-1.5`}>
+            <p className="text-slate-400 font-medium">Available Permissions &amp; Cloud Split</p>
+            <p className="flex items-center gap-1.5">
+              <Cloud className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+              <span>Cloud: Command routing &amp; network lookups</span>
+            </p>
+            <p className="flex items-center gap-1.5">
+              <Laptop className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <span>
+                Local Mac Gate:{' '}
+                <strong className={companion.automationEnabled ? 'text-emerald-400' : 'text-amber-300'}>
+                  {companion.automationEnabled ? 'Unlocked' : 'Locked'}
+                </strong>
+              </span>
+            </p>
+            <p className="text-slate-400">
+              Permissions: Automation, Files &amp; Folders, Microphone{companion.playwrightAvailable ? ', Playwright Browser' : ''}.
+            </p>
+          </div>
+
+          <div className={`${subCls} p-4 space-y-1.5`}>
+            <p className="text-slate-400 font-medium">Allowed Apps &amp; Recent Activity</p>
+            <p className="text-slate-300 truncate" title={allowedAppsList.join(', ')}>
+              Apps ({allowedAppsList.length}): {allowedAppsList.join(', ')}
+            </p>
+            {recentAutomation.length === 0 ? (
+              <p className="text-slate-500">No recent automation actions recorded.</p>
+            ) : (
+              <ul className="space-y-1">
+                {recentAutomation.map((ev) => (
+                  <li key={ev.id} className="truncate text-slate-400">
+                    • {ev.title}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        {connResult && (
+          <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 rounded-lg px-3.5 py-2">
+            {connResult}
+          </p>
+        )}
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Identity & Personalization */}
@@ -195,7 +340,7 @@ export function SettingsView({
               onChange={(e) => update({ requireConfirmationForAutomation: e.target.checked })}
               className="accent-emerald-500"
             />
-            <span>Require explicit confirmation before launching macOS apps or browser workflows</span>
+            <span>Require explicit confirmation before launching macOS apps, file operations, or browser workflows</span>
           </label>
         </section>
 

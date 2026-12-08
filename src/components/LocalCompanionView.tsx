@@ -1,26 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
   Copy,
+  FolderOpen,
   Laptop,
   Lock,
+  Plus,
   RefreshCw,
   ShieldAlert,
   Terminal,
+  Trash2,
   Unlock,
   XCircle,
 } from 'lucide-react';
 import { APPROVED_APPLICATIONS } from '../shared/ecosystem';
-import type { ActivityEvent, CompanionStatus, UserPreferences } from '../shared/types';
+import type {
+  ActivityEvent,
+  CompanionStatus,
+  HostSystemMetrics,
+  UserPreferences,
+} from '../shared/types';
 import {
+  addCompanionCustomApp,
   clearCompanionToken,
   fetchCompanionAudit,
+  fetchCompanionMetrics,
   hasCompanionToken,
   launchCompanionApp,
   openCompanionProject,
+  removeCompanionCustomApp,
+  runCompanionFileOperation,
   setCompanionTokenInMemory,
   toggleCompanionAutomation,
 } from '../services/companionClient';
+import { formatBytes } from '../services/telemetry';
 
 interface LocalCompanionViewProps {
   preferences: UserPreferences;
@@ -34,12 +48,12 @@ const MACOS_PERMISSIONS = [
   {
     name: 'Automation',
     path: 'System Settings → Privacy & Security → Automation',
-    purpose: 'Permits Terminal / Node to request macOS to open allowlisted apps like VS Code and Safari.',
+    purpose: 'Permits Terminal / Node to request macOS to open allowlisted apps like VS Code, Safari, System Settings, and Calendar.',
   },
   {
-    name: 'Accessibility',
-    path: 'System Settings → Privacy & Security → Accessibility',
-    purpose: 'Required only if you enable UI-level desktop workflows beyond basic app launching.',
+    name: 'Files and Folders',
+    path: 'System Settings → Privacy & Security → Files and Folders',
+    purpose: 'Required for opening, locating, creating, or authorized reading inside Downloads, Desktop, Documents, and Projects.',
   },
   {
     name: 'Microphone',
@@ -47,14 +61,14 @@ const MACOS_PERMISSIONS = [
     purpose: 'Required for speech-to-text voice commands in the Jarvis interface.',
   },
   {
-    name: 'Files and Folders',
-    path: 'System Settings → Privacy & Security → Files and Folders',
-    purpose: 'Required when opening configured project directories inside your home folder.',
+    name: 'Accessibility (Optional)',
+    path: 'System Settings → Privacy & Security → Accessibility',
+    purpose: 'Required only if you extend workflows to UI-level scripting.',
   },
   {
     name: 'Screen Recording (Optional)',
     path: 'System Settings → Privacy & Security → Screen Recording',
-    purpose: 'Only needed if you later enable screen-capture workflows.',
+    purpose: 'Only needed if screen-capture workflows are added later.',
   },
 ];
 
@@ -78,21 +92,37 @@ export function LocalCompanionView({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [companionAudit, setCompanionAudit] = useState<ActivityEvent[]>([]);
+  const [lastSuccess, setLastSuccess] = useState<CompanionStatus['lastSuccess']>(
+    companion.lastSuccess ?? null,
+  );
+  const [macMetrics, setMacMetrics] = useState<HostSystemMetrics | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  const loadAudit = async () => {
-    if (!companion.connected || !companion.authenticated) return;
-    try {
-      const events = await fetchCompanionAudit(preferences.companionUrl);
-      setCompanionAudit(events);
-    } catch {
-      // ignore
+  const [customAppLabel, setCustomAppLabel] = useState('');
+  const [customMacApp, setCustomMacApp] = useState('');
+  const [appBusy, setAppBusy] = useState(false);
+
+  const loadCompanionDetails = useCallback(async () => {
+    if (!companion.connected || !companion.authenticated) {
+      setMacMetrics(null);
+      return;
     }
-  };
+    try {
+      const [auditRes, metricsRes] = await Promise.all([
+        fetchCompanionAudit(preferences.companionUrl),
+        fetchCompanionMetrics(preferences.companionUrl),
+      ]);
+      setCompanionAudit(auditRes.events);
+      setLastSuccess(auditRes.lastSuccess ?? companion.lastSuccess ?? null);
+      setMacMetrics(metricsRes);
+    } catch {
+      // ignore transient error
+    }
+  }, [companion.authenticated, companion.connected, companion.lastSuccess, preferences.companionUrl]);
 
   useEffect(() => {
-    void loadAudit();
-  }, [companion.connected, companion.authenticated]);
+    void loadCompanionDetails();
+  }, [loadCompanionDetails]);
 
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,6 +136,22 @@ export function LocalCompanionView({
       setCompanionTokenInMemory(tokenInput.trim());
     }
     await onRefreshCompanion();
+    await loadCompanionDetails();
+    setBusy(false);
+  };
+
+  const handleConnectionTest = async () => {
+    setBusy(true);
+    setFeedback(null);
+    await onRefreshCompanion();
+    await loadCompanionDetails();
+    setFeedback(
+      companion.connected
+        ? companion.authenticated
+          ? `Connection verified: Companion v${companion.version || '1.2.0'} on ${companion.hostname}.`
+          : 'Companion reachable on 127.0.0.1:4848, awaiting pairing token.'
+        : 'Connection test failed: companion not reachable on 127.0.0.1:4848.',
+    );
     setBusy(false);
   };
 
@@ -113,6 +159,7 @@ export function LocalCompanionView({
     clearCompanionToken();
     setTokenInput('');
     setCompanionAudit([]);
+    setMacMetrics(null);
     await onRefreshCompanion();
     setFeedback('Pairing token cleared from active browser memory.');
   };
@@ -124,7 +171,7 @@ export function LocalCompanionView({
       const nextState = !companion.automationEnabled;
       await toggleCompanionAutomation(preferences.companionUrl, nextState);
       await onRefreshCompanion();
-      await loadAudit();
+      await loadCompanionDetails();
       onAddActivity({
         category: 'permission',
         title: nextState ? 'Mac Automation Enabled' : 'Mac Automation Revoked',
@@ -143,9 +190,46 @@ export function LocalCompanionView({
     try {
       const res = await launchCompanionApp(preferences.companionUrl, appId);
       setFeedback(res.summary);
-      await loadAudit();
+      await loadCompanionDetails();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Launch failed.');
+    }
+  };
+
+  const handleAddCustomApp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customMacApp.trim()) return;
+    setAppBusy(true);
+    setFeedback(null);
+    try {
+      const res = await addCompanionCustomApp(preferences.companionUrl, {
+        label: customAppLabel.trim() || customMacApp.trim(),
+        macApp: customMacApp.trim(),
+      });
+      setCustomAppLabel('');
+      setCustomMacApp('');
+      setFeedback(`Added "${res.app.label}" (${res.app.macApp}) to the Mac companion allowlist.`);
+      await onRefreshCompanion();
+      await loadCompanionDetails();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to add custom app.');
+    } finally {
+      setAppBusy(false);
+    }
+  };
+
+  const handleRemoveCustomApp = async (id: string) => {
+    setAppBusy(true);
+    setFeedback(null);
+    try {
+      await removeCompanionCustomApp(preferences.companionUrl, id);
+      setFeedback(`Removed custom application "${id}".`);
+      await onRefreshCompanion();
+      await loadCompanionDetails();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to remove custom app.');
+    } finally {
+      setAppBusy(false);
     }
   };
 
@@ -157,9 +241,24 @@ export function LocalCompanionView({
     try {
       const res = await openCompanionProject(preferences.companionUrl, projectId, openWith);
       setFeedback(res.summary);
-      await loadAudit();
+      await loadCompanionDetails();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Unable to open project folder.');
+    }
+  };
+
+  const handleOpenApprovedDir = async (dirId: string) => {
+    setFeedback(null);
+    try {
+      const res = await runCompanionFileOperation(preferences.companionUrl, {
+        operation: 'open_folder',
+        targetPath: dirId,
+        openWith: 'finder',
+      });
+      setFeedback(res.summary);
+      await loadCompanionDetails();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to open directory.');
     }
   };
 
@@ -169,24 +268,128 @@ export function LocalCompanionView({
     setTimeout(() => setCopiedCmd(false), 1800);
   };
 
+  const mergedApps = [
+    ...APPROVED_APPLICATIONS.map((a) => ({
+      id: a.id,
+      label: a.label,
+      macApp: a.macAppName,
+      builtin: true,
+    })),
+    ...(companion.customApps || []),
+  ];
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-emerald-500/15 pb-4">
         <div>
           <h1 className="font-display text-2xl font-semibold">macOS Local Companion</h1>
           <p className="text-sm text-slate-400">
-            Secure localhost bridge (`127.0.0.1:4848`) for explicit macOS app launching and Playwright browser workflows.
+            Authenticated localhost bridge (127.0.0.1:4848) connecting Vercel/SPPY-OS to allowlisted Mac applications, controlled directories, and real hardware metrics.
           </p>
         </div>
         <button
           type="button"
-          onClick={() => void onRefreshCompanion()}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-emerald-500/25 text-xs font-medium text-emerald-300 hover:bg-emerald-500/10 self-start"
+          disabled={busy}
+          onClick={() => void handleConnectionTest()}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-emerald-500/25 text-xs font-medium text-emerald-300 hover:bg-emerald-500/10 self-start disabled:opacity-50"
         >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Check Status
+          <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+          Test &amp; Reconnect
         </button>
       </div>
+
+      {/* Cloud vs Local Mac Capabilities Distinction */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className={`${cardCls} p-4 flex items-start gap-3`}>
+          <Cloud className="h-5 w-5 text-cyan-400 shrink-0 mt-0.5" />
+          <div>
+            <p className="text-sm font-semibold">Cloud Intelligence (Vercel / Server)</p>
+            <p className="text-xs text-slate-400 mt-1">
+              Runs speech intent interpretation, Gemini reasoning, DNS/TLS/IP network lookups, and Research briefings. Never touches your Mac files directly.
+            </p>
+          </div>
+        </div>
+        <div className={`${cardCls} p-4 flex items-start gap-3`}>
+          <Laptop className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
+          <div>
+            <p className="text-sm font-semibold">Local Mac Companion (127.0.0.1:4848)</p>
+            <p className="text-xs text-slate-400 mt-1">
+              Runs strictly on your MacBook with Bearer pairing auth and explicit automation gate. Executes allowlisted apps, confined folder/file actions, and native browser workflows.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Live Companion Summary Strip */}
+      <div className={`${cardCls} p-5 grid grid-cols-2 md:grid-cols-4 gap-4`}>
+        <div>
+          <p className="text-[11px] uppercase tracking-wider text-slate-500">Status</p>
+          <p className="text-sm font-semibold mt-1">
+            {companion.connected && companion.authenticated ? (
+              <span className="text-emerald-400">Connected · Paired</span>
+            ) : companion.connected ? (
+              <span className="text-amber-400">Reachable · Token Needed</span>
+            ) : (
+              <span className="text-slate-400">Disconnected</span>
+            )}
+          </p>
+        </div>
+        <div>
+          <p className="text-[11px] uppercase tracking-wider text-slate-500">Companion Version</p>
+          <p className="text-sm font-mono mt-1">
+            {companion.version ? `v${companion.version}` : '—'}
+          </p>
+        </div>
+        <div>
+          <p className="text-[11px] uppercase tracking-wider text-slate-500">Mac Host / OS</p>
+          <p className="text-sm font-mono mt-1 truncate">
+            {companion.hostname ? `${companion.hostname} (${companion.platform})` : 'Not connected'}
+          </p>
+        </div>
+        <div>
+          <p className="text-[11px] uppercase tracking-wider text-slate-500">Last Successful Command</p>
+          <p className="text-xs mt-1 truncate text-emerald-300">
+            {lastSuccess ? `${lastSuccess.title} (${new Date(lastSuccess.timestamp).toLocaleTimeString()})` : 'None in session'}
+          </p>
+        </div>
+      </div>
+
+      {macMetrics && (
+        <div className={`${cardCls} p-5 grid grid-cols-2 md:grid-cols-5 gap-3 text-xs`}>
+          <div className={`${subCls} p-3`}>
+            <p className="text-slate-400">Mac CPU</p>
+            <p className="font-mono text-base font-semibold mt-0.5">{macMetrics.cpuLoadPercent}%</p>
+          </div>
+          <div className={`${subCls} p-3`}>
+            <p className="text-slate-400">Mac RAM</p>
+            <p className="font-mono text-base font-semibold mt-0.5">
+              {macMetrics.memoryUsagePercent}% ({formatBytes(macMetrics.memoryUsedBytes)})
+            </p>
+          </div>
+          <div className={`${subCls} p-3`}>
+            <p className="text-slate-400">Storage Used</p>
+            <p className="font-mono text-base font-semibold mt-0.5">
+              {macMetrics.disk ? `${macMetrics.disk.usagePercent}%` : 'Unavailable'}
+            </p>
+          </div>
+          <div className={`${subCls} p-3`}>
+            <p className="text-slate-400">Battery</p>
+            <p className="font-mono text-base font-semibold mt-0.5">
+              {macMetrics.battery
+                ? `${macMetrics.battery.percent}% (${macMetrics.battery.charging ? 'Charging' : 'Battery'})`
+                : 'Desktop / AC'}
+            </p>
+          </div>
+          <div className={`${subCls} p-3`}>
+            <p className="text-slate-400">Network</p>
+            <p className="font-mono text-base font-semibold mt-0.5 truncate">
+              {macMetrics.network?.connected
+                ? macMetrics.network.interfaces.map((i) => i.name).join(', ')
+                : 'Offline'}
+            </p>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Pairing & Authorization */}
@@ -218,7 +421,7 @@ export function LocalCompanionView({
             </div>
             <div>
               <label className="block text-xs text-slate-400 mb-1">
-                Pairing Token (held strictly in session memory)
+                Pairing Token / LOCAL_AGENT_SECRET (kept strictly in browser session memory)
               </label>
               <input
                 type="password"
@@ -241,7 +444,7 @@ export function LocalCompanionView({
                 disabled={busy}
                 className="px-4 py-2 rounded-lg bg-emerald-500 text-[#05110B] text-xs font-semibold hover:bg-emerald-400 transition-colors"
               >
-                {busy ? 'Connecting...' : 'Pair Local Companion'}
+                {busy ? 'Connecting...' : 'Pair & Reconnect'}
               </button>
               {hasCompanionToken() && (
                 <button
@@ -272,7 +475,7 @@ export function LocalCompanionView({
               <p className="text-sm font-medium">Desktop Automation Gate</p>
               <p className="text-xs text-slate-400 mt-0.5">
                 {companion.automationEnabled
-                  ? 'Approved apps and browser workflows are active.'
+                  ? 'Approved apps, file routes, and browser workflows are active.'
                   : 'Locked by default until you explicitly enable control.'}
               </p>
             </div>
@@ -325,19 +528,32 @@ export function LocalCompanionView({
             </button>
           </div>
           <p className="text-[11px] text-slate-400">
-            Run from your local SPPY-OS project root (e.g. <code className="text-slate-300">~/Projects/SPPY</code>). If your local folder does not yet have <code className="text-slate-300">companion/</code>, pull or export the latest SPPY-OS project archive first.
+            Run from <code className="text-slate-300">/Users/safalpanta/Projects/SPPY</code> once synced with the repository. Supports HTTPS Private Network Access from Vercel.
           </p>
 
           <div className="space-y-2.5">
             <p className="text-xs font-medium text-slate-300">
-              Required macOS Security Permissions (must be approved directly in System Settings):
+              Available &amp; Required macOS Permissions:
             </p>
-            <div className="space-y-2">
+            <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+              {companion.permissions && companion.permissions.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pb-1">
+                  {companion.permissions.map((p) => (
+                    <div key={p.id} className={`${subCls} p-2.5`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium">{p.name}</span>
+                        <span className="text-[10px] font-mono text-emerald-400">{p.status}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">{p.note}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
               {MACOS_PERMISSIONS.map((perm) => (
                 <div key={perm.name} className={`${subCls} p-3 space-y-0.5`}>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-emerald-300">{perm.name}</span>
-                    <span className="text-[11px] font-mono text-slate-500">{perm.path}</span>
+                    <span className="text-[11px] font-mono text-slate-500 truncate">{perm.path}</span>
                   </div>
                   <p className="text-xs text-slate-400">{perm.purpose}</p>
                 </div>
@@ -347,31 +563,107 @@ export function LocalCompanionView({
         </section>
       </div>
 
-      {/* Allowlisted Applications & Companion Audit Log */}
+      {/* Allowlisted Applications, Directories & Companion Audit Log */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className={`${cardCls} lg:col-span-5 p-6 space-y-4`}>
-          <h2 className="font-display text-lg font-semibold">Approved Application Allowlist</h2>
+        <section className={`${cardCls} lg:col-span-6 p-6 space-y-4`}>
+          <h2 className="font-display text-lg font-semibold">Allowed macOS Applications</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {APPROVED_APPLICATIONS.map((app) => (
+            {mergedApps.map((app) => (
               <div
                 key={app.id}
                 className={`${subCls} p-3 flex items-center justify-between gap-2`}
               >
                 <div className="min-w-0">
                   <p className="text-xs font-medium truncate">{app.label}</p>
-                  <p className="text-[11px] text-slate-500 truncate">{app.macAppName}</p>
+                  <p className="text-[11px] text-slate-500 truncate">{app.macApp}</p>
                 </div>
-                <button
-                  type="button"
-                  disabled={!companion.connected || !companion.authenticated || !companion.automationEnabled}
-                  onClick={() => void handleTestLaunch(app.id)}
-                  className="text-[11px] font-medium text-emerald-400 hover:text-emerald-300 disabled:opacity-30 shrink-0"
-                >
-                  Launch
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!companion.connected || !companion.authenticated || !companion.automationEnabled}
+                    onClick={() => void handleTestLaunch(app.id)}
+                    className="text-[11px] font-medium text-emerald-400 hover:text-emerald-300 disabled:opacity-30"
+                  >
+                    Launch
+                  </button>
+                  {!app.builtin && (
+                    <button
+                      type="button"
+                      disabled={appBusy}
+                      onClick={() => void handleRemoveCustomApp(app.id)}
+                      title="Remove custom application"
+                      className="text-rose-400 hover:text-rose-300 disabled:opacity-30"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
+
+          {/* Add Custom macOS Application */}
+          {companion.connected && companion.authenticated && (
+            <form onSubmit={handleAddCustomApp} className="pt-3 border-t border-emerald-500/12 space-y-2.5">
+              <p className="text-xs font-medium text-slate-300">Add Custom macOS Application</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={customAppLabel}
+                  onChange={(e) => setCustomAppLabel(e.target.value)}
+                  placeholder="Display name (e.g. Spotify)"
+                  className={`rounded-lg px-3 py-2 text-xs border focus:outline-none focus:border-emerald-400 ${
+                    isLight ? 'bg-slate-50 border-slate-300' : 'bg-[#080C0A] border-emerald-500/20 text-white'
+                  }`}
+                />
+                <input
+                  type="text"
+                  value={customMacApp}
+                  onChange={(e) => setCustomMacApp(e.target.value)}
+                  placeholder="Exact macOS app name (e.g. Spotify)"
+                  className={`rounded-lg px-3 py-2 text-xs border focus:outline-none focus:border-emerald-400 ${
+                    isLight ? 'bg-slate-50 border-slate-300' : 'bg-[#080C0A] border-emerald-500/20 text-white'
+                  }`}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={appBusy || !customMacApp.trim()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-500 text-[#05110B] text-xs font-semibold hover:bg-emerald-400 disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add to Allowlist
+              </button>
+            </form>
+          )}
+
+          {companion.authenticated && companion.approvedDirectories && companion.approvedDirectories.length > 0 && (
+            <div className="pt-3 border-t border-emerald-500/12 space-y-2">
+              <p className="text-xs font-medium text-slate-300">Approved File &amp; Folder Roots</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {companion.approvedDirectories.map((dir) => (
+                  <div
+                    key={dir.id}
+                    className={`${subCls} p-2.5 flex items-center justify-between gap-2`}
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium truncate">{dir.label}</p>
+                      <p className="text-[11px] font-mono text-slate-500 truncate">{dir.path}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!companion.automationEnabled || !dir.exists}
+                      onClick={() => void handleOpenApprovedDir(dir.id)}
+                      className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300 disabled:opacity-30 shrink-0"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Finder
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {companion.authenticated && companion.approvedProjects && companion.approvedProjects.length > 0 && (
             <div className="pt-3 border-t border-emerald-500/12 space-y-2">
@@ -410,17 +702,17 @@ export function LocalCompanionView({
           )}
         </section>
 
-        <section className={`${cardCls} lg:col-span-7 p-6 space-y-4`}>
+        <section className={`${cardCls} lg:col-span-6 p-6 space-y-4`}>
           <div className="flex items-center justify-between">
-            <h2 className="font-display text-lg font-semibold">Companion Action Audit Log</h2>
+            <h2 className="font-display text-lg font-semibold">Recent Automation Activity</h2>
             <Laptop className="h-4 w-4 text-emerald-400" />
           </div>
           {companionAudit.length === 0 ? (
             <p className="text-xs text-slate-400 py-8 text-center">
-              Pair and authenticate your Local Companion to inspect recent macOS automation audit records.
+              Pair and authenticate your Local Companion to inspect live macOS automation audit records.
             </p>
           ) : (
-            <div className="divide-y divide-emerald-500/10 max-h-[260px] overflow-y-auto">
+            <div className="divide-y divide-emerald-500/10 max-h-[380px] overflow-y-auto">
               {companionAudit.map((ev) => (
                 <div key={ev.id} className="py-2.5 flex items-start justify-between gap-3">
                   <div className="flex items-start gap-2 min-w-0">

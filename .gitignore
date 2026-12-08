@@ -9,3 +9,5 @@ coverage/
 .sppy-runtime-config.json
 .companion-token
 companion/approved-projects.json
+companion/custom-apps.json
+companion/node_modules/

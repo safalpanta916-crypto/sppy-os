@@ -251,8 +251,12 @@ export default function App() {
             <SettingsView
               preferences={preferences}
               intelligenceStatus={intelligenceStatus}
+              companion={companion}
+              activityLog={activityLog}
               conversation={conversation}
               onUpdatePreferences={handleUpdatePreferences}
+              onRefreshCompanion={refreshCompanion}
+              onSwitchView={setActiveView}
               onClearHistory={handleClearHistory}
               onResetSystem={handleResetSystem}
             />

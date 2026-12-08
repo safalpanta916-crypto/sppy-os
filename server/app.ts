@@ -239,6 +239,7 @@ export function createApiApp(port = Number(process.env.PORT) || 3000): express.E
         assistantName?: unknown;
         preferredBrowser?: unknown;
         companionConnected?: unknown;
+        customApps?: unknown;
         history?: unknown;
       };
 
@@ -267,6 +268,18 @@ export function createApiApp(port = Number(process.env.PORT) || 3000): express.E
           ? body.preferredBrowser
           : 'safari';
 
+      const customApps = Array.isArray(body.customApps)
+        ? body.customApps
+            .filter(
+              (item): item is { id: string; label: string; macApp: string } =>
+                Boolean(item) &&
+                typeof item.id === 'string' &&
+                typeof item.label === 'string' &&
+                typeof item.macApp === 'string',
+            )
+            .slice(0, 25)
+        : [];
+
       const history = Array.isArray(body.history)
         ? body.history
             .filter(
@@ -284,6 +297,7 @@ export function createApiApp(port = Number(process.env.PORT) || 3000): express.E
         assistantName,
         preferredBrowser,
         companionConnected: Boolean(body.companionConnected),
+        customApps,
         history,
       });
 

@@ -22,11 +22,20 @@ export type IntentType =
   | 'browser.open_url'
   | 'browser.youtube_search'
   | 'browser.web_search'
+  | 'file.operation'
   | 'mode.switch'
   | 'system.status'
   | 'system.time'
   | 'security.lookup'
   | 'workflow.close';
+
+export type FileOperationType =
+  | 'open_folder'
+  | 'open_file'
+  | 'locate_files'
+  | 'create_folder'
+  | 'create_text_file'
+  | 'read_file';
 
 export interface ApprovedApplication {
   id: string;
@@ -71,19 +80,47 @@ export interface UserPreferences {
   apiNaming: ApiNamingConfig;
 }
 
+export interface CommandStep {
+  intent: Exclude<IntentType, 'conversation.reply'>;
+  parameters: {
+    application?: string;
+    url?: string;
+    query?: string;
+    preferredBrowser?: PreferredBrowser;
+    mode?: PersonalMode;
+    domain?: string;
+    lookupType?: 'dns' | 'ip' | 'domain';
+    requiresPlayback?: boolean;
+    fileOperation?: FileOperationType;
+    targetPath?: string;
+    directory?: string;
+    openWith?: 'finder' | 'vscode' | 'terminal' | 'default';
+    content?: string;
+  };
+  requiresConfirmation: boolean;
+  sensitiveReason?: string;
+}
+
 export interface CommandAction {
   intent: IntentType;
   parameters: {
     application?: string;
     url?: string;
     query?: string;
+    preferredBrowser?: PreferredBrowser;
     mode?: PersonalMode;
     domain?: string;
     lookupType?: 'dns' | 'ip' | 'domain';
     requiresPlayback?: boolean;
+    fileOperation?: FileOperationType;
+    targetPath?: string;
+    directory?: string;
+    openWith?: 'finder' | 'vscode' | 'terminal' | 'default';
+    content?: string;
   };
   requiresConfirmation: boolean;
   sensitiveReason?: string;
+  steps?: CommandStep[];
 }
 
 export interface InterpretResponse {
@@ -133,12 +170,17 @@ export interface HostSystemMetrics {
   disk?: {
     totalBytes: number;
     usedBytes: number;
+    availableBytes?: number;
     usagePercent: number;
   };
   battery?: {
     percent: number;
     charging: boolean;
     sourceLabel: string;
+  };
+  network?: {
+    connected: boolean;
+    interfaces: Array<{ name: string; address: string }>;
   };
   timestamp: string;
 }
@@ -161,6 +203,20 @@ export interface IntelligenceStatus {
   model: string;
 }
 
+export interface CompanionAppEntry {
+  id: string;
+  label: string;
+  macApp: string;
+  builtin: boolean;
+}
+
+export interface CompanionPermissionItem {
+  id: string;
+  name: string;
+  status: string;
+  note: string;
+}
+
 export interface CompanionStatus {
   connected: boolean;
   authenticated: boolean;
@@ -170,7 +226,17 @@ export interface CompanionStatus {
   hostname?: string;
   playwrightAvailable?: boolean;
   allowlistedApps?: string[];
+  configuredApps?: CompanionAppEntry[];
+  customApps?: CompanionAppEntry[];
   approvedProjects?: Array<{ id: string; label: string; path: string }>;
+  approvedDirectories?: Array<{ id: string; label: string; path: string; exists: boolean }>;
+  permissions?: CompanionPermissionItem[];
+  lastSuccess?: {
+    title: string;
+    detail: string;
+    timestamp: string;
+    category: string;
+  } | null;
   lastError?: string;
 }
 

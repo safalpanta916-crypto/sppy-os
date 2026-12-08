@@ -41,6 +41,7 @@ import {
   fetchCompanionMetrics,
   launchCompanionApp,
   runCompanionBrowserWorkflow,
+  runCompanionFileOperation,
 } from '../services/companionClient';
 import {
   collectBrowserTelemetry,
@@ -391,11 +392,18 @@ export function CommandDeck({
 
   const executeResolvedAction = useCallback(
     async (action: CommandAction, assistantReply: string, skipConfirmation = false) => {
+      const stepsToCheck = action.steps && action.steps.length > 0 ? action.steps : [action];
       const needsConfirm =
         !skipConfirmation &&
         (action.requiresConfirmation ||
+          stepsToCheck.some((s) => s.requiresConfirmation) ||
           (preferences.requireConfirmationForAutomation &&
-            (action.intent === 'application.launch' || action.intent === 'browser.youtube_search')));
+            stepsToCheck.some(
+              (s) =>
+                s.intent === 'application.launch' ||
+                s.intent === 'browser.youtube_search' ||
+                s.intent === 'file.operation',
+            )));
 
       if (needsConfirm && companion.connected && companion.authenticated && companion.automationEnabled) {
         setPendingAction({ action, reply: assistantReply });
@@ -405,6 +413,127 @@ export function CommandDeck({
           detail: action.sensitiveReason || 'Awaiting operator confirmation before local execution.',
           status: 'pending',
         });
+        return;
+      }
+
+      // Multi-step pipeline (e.g. "open Safari and search for cybersecurity news")
+      if (action.steps && action.steps.length > 0) {
+        const summaries: string[] = [];
+        let lastUrl: string | undefined;
+        let lastBrowserLabel: string | undefined;
+        let anyFailed = false;
+
+        for (const step of action.steps) {
+          if (step.intent === 'application.launch' && step.parameters.application) {
+            if (!companion.connected || !companion.authenticated || !companion.automationEnabled) {
+              summaries.push(
+                `Mac companion unavailable to launch ${step.parameters.application}.`,
+              );
+              anyFailed = true;
+              continue;
+            }
+            try {
+              const res = await launchCompanionApp(
+                preferences.companionUrl,
+                step.parameters.application,
+              );
+              summaries.push(res.summary);
+              onAddActivity({
+                category: 'launch',
+                title: `Launched ${step.parameters.application}`,
+                detail: res.summary,
+                status: 'completed',
+              });
+            } catch (err) {
+              anyFailed = true;
+              const errMsg = err instanceof Error ? err.message : 'Application launch failed.';
+              summaries.push(errMsg);
+            }
+          } else if (
+            (step.intent === 'browser.web_search' ||
+              step.intent === 'browser.youtube_search' ||
+              step.intent === 'browser.open_url') &&
+            step.parameters.url
+          ) {
+            const targetBrowser = step.parameters.preferredBrowser || preferences.preferredBrowser;
+            if (companion.connected && companion.authenticated && companion.automationEnabled) {
+              try {
+                const wfType =
+                  step.intent === 'browser.youtube_search'
+                    ? 'youtube_search'
+                    : step.intent === 'browser.web_search'
+                      ? 'web_search'
+                      : 'open_url';
+                const res = await runCompanionBrowserWorkflow(preferences.companionUrl, {
+                  type: wfType,
+                  query: step.parameters.query,
+                  url: step.parameters.url,
+                  requiresPlayback: step.parameters.requiresPlayback,
+                  preferredBrowser: targetBrowser,
+                });
+                summaries.push(res.summary);
+                lastUrl = res.url || step.parameters.url;
+                lastBrowserLabel = 'Open Link in Tab';
+                onAddActivity({
+                  category: 'automation',
+                  title: 'Multi-step Browser Workflow',
+                  detail: res.summary,
+                  status: 'completed',
+                });
+              } catch (err) {
+                anyFailed = true;
+                summaries.push(err instanceof Error ? err.message : 'Browser workflow failed.');
+                lastUrl = step.parameters.url;
+                lastBrowserLabel = `Open Search for "${step.parameters.query || 'Destination'}"`;
+              }
+            } else {
+              lastUrl = step.parameters.url;
+              lastBrowserLabel = step.parameters.query
+                ? `Open Search for "${step.parameters.query}"`
+                : 'Open Destination';
+              summaries.push(`Prepared search URL (${step.parameters.url}). Connect Local Companion for hands-free ${targetBrowser} control.`);
+            }
+          } else if (step.intent === 'file.operation' && step.parameters.fileOperation) {
+            if (!companion.connected || !companion.authenticated || !companion.automationEnabled) {
+              anyFailed = true;
+              summaries.push('Mac companion is required for local file operations.');
+            } else {
+              try {
+                const res = await runCompanionFileOperation(preferences.companionUrl, {
+                  operation: step.parameters.fileOperation,
+                  targetPath: step.parameters.targetPath,
+                  query: step.parameters.query,
+                  directory: step.parameters.directory,
+                  openWith: step.parameters.openWith,
+                  content: step.parameters.content,
+                  authorized: true,
+                });
+                summaries.push(res.summary);
+              } catch (err) {
+                anyFailed = true;
+                summaries.push(err instanceof Error ? err.message : 'File operation failed.');
+              }
+            }
+          }
+        }
+
+        const combined = summaries.length > 0 ? summaries.join(' ') : assistantReply;
+        onAddConversation({
+          id: `ast_${Date.now()}`,
+          role: 'assistant',
+          text: combined,
+          timestamp: new Date().toISOString(),
+          intent: action.intent,
+          actionResult: lastUrl
+            ? {
+                status: companion.connected && companion.authenticated ? 'completed' : 'browser_link',
+                summary: combined,
+                externalUrl: lastUrl,
+                externalLabel: lastBrowserLabel,
+              }
+            : { status: anyFailed ? 'failed' : 'completed', summary: combined },
+        });
+        speakReply(combined, anyFailed ? 'error' : 'success');
         return;
       }
 
@@ -473,9 +602,31 @@ export function CommandDeck({
 
       if (action.intent === 'system.status') {
         const activeMetrics = macMetrics || hostMetrics;
-        const summaryText = activeMetrics
-          ? `${activeMetrics.source === 'mac-companion' ? 'MacBook' : 'Host server'} CPU is at ${activeMetrics.cpuLoadPercent}% and memory usage is ${activeMetrics.memoryUsagePercent}%. Local companion is ${companion.connected ? 'connected' : 'disconnected'}.`
-          : assistantReply;
+        let summaryText = assistantReply;
+        if (activeMetrics) {
+          const parts: string[] = [
+            `${activeMetrics.source === 'mac-companion' ? `MacBook (${activeMetrics.hostname})` : 'Host server'} CPU is at ${activeMetrics.cpuLoadPercent}% and memory usage is ${activeMetrics.memoryUsagePercent}%`,
+          ];
+          if (activeMetrics.disk) {
+            parts.push(
+              `storage is ${activeMetrics.disk.usagePercent}% used (${formatBytes(activeMetrics.disk.availableBytes ?? activeMetrics.disk.totalBytes - activeMetrics.disk.usedBytes)} free)`,
+            );
+          }
+          if (activeMetrics.battery) {
+            parts.push(
+              `battery is at ${activeMetrics.battery.percent}% (${activeMetrics.battery.charging ? 'charging' : 'on battery'})`,
+            );
+          }
+          if (activeMetrics.network) {
+            parts.push(
+              activeMetrics.network.connected
+                ? `network is online (${activeMetrics.network.interfaces.map((i) => i.name).join(', ')})`
+                : 'network appears offline',
+            );
+          }
+          const appCount = companion.configuredApps?.length ?? APPROVED_APPLICATIONS.length;
+          summaryText = `${parts.join(', ')}. Local companion is ${companion.connected && companion.authenticated ? `paired with ${appCount} configured apps` : 'disconnected'}.`;
+        }
 
         onAddConversation({
           id: `ast_${Date.now()}`,
@@ -486,6 +637,91 @@ export function CommandDeck({
           actionResult: { status: 'completed', summary: 'Reported live system telemetry.' },
         });
         speakReply(summaryText);
+        return;
+      }
+
+      if (action.intent === 'file.operation' && action.parameters.fileOperation) {
+        if (!companion.connected || !companion.authenticated || !companion.automationEnabled) {
+          const msg = !companion.connected
+            ? 'Cannot perform local Mac file operations because the Local Companion is not connected. Open Local Companion to start and pair it.'
+            : !companion.authenticated
+              ? 'Local Companion is detected but not paired. Enter your pairing token in the Local Companion tab.'
+              : 'Desktop automation is currently locked. Enable control in Local Companion settings before running file operations.';
+
+          onAddActivity({
+            category: 'automation',
+            title: `File Operation Blocked: ${action.parameters.fileOperation}`,
+            detail: msg,
+            status: 'blocked',
+          });
+          onAddConversation({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            text: msg,
+            timestamp: new Date().toISOString(),
+            intent: action.intent,
+            actionResult: { status: 'failed', summary: 'Local Companion authorization required.' },
+          });
+          setVoiceNotice({ kind: 'error', text: msg });
+          speakReply(msg, 'error', 'Companion unavailable');
+          return;
+        }
+
+        try {
+          const res = await runCompanionFileOperation(preferences.companionUrl, {
+            operation: action.parameters.fileOperation,
+            targetPath: action.parameters.targetPath,
+            query: action.parameters.query,
+            directory: action.parameters.directory,
+            openWith: action.parameters.openWith,
+            content: action.parameters.content,
+            authorized: true,
+          });
+          let detailReply = res.summary;
+          if (res.matches && res.matches.length > 0) {
+            const top = res.matches
+              .slice(0, 6)
+              .map((m) => `• ${m.name} (${m.path})`)
+              .join('\n');
+            detailReply = `${res.summary}\n${top}`;
+          } else if (res.content !== undefined) {
+            const preview = res.content.slice(0, 800);
+            detailReply = `${res.summary}\n\n${preview}${res.content.length > 800 ? '\n…(truncated)' : ''}`;
+          }
+          onAddActivity({
+            category: 'automation',
+            title: `File: ${action.parameters.fileOperation}`,
+            detail: res.summary,
+            status: 'completed',
+          });
+          onAddConversation({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            text: detailReply,
+            timestamp: new Date().toISOString(),
+            intent: action.intent,
+            actionResult: { status: 'completed', summary: res.summary },
+          });
+          speakReply(res.summary, 'success', res.summary);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'File operation failed.';
+          onAddActivity({
+            category: 'automation',
+            title: `File Error: ${action.parameters.fileOperation}`,
+            detail: errMsg,
+            status: 'failed',
+          });
+          onAddConversation({
+            id: `ast_${Date.now()}`,
+            role: 'assistant',
+            text: errMsg,
+            timestamp: new Date().toISOString(),
+            intent: action.intent,
+            actionResult: { status: 'failed', summary: errMsg },
+          });
+          setVoiceNotice({ kind: 'error', text: errMsg });
+          speakReply(errMsg, 'error', 'File operation failed');
+        }
         return;
       }
 
@@ -564,6 +800,7 @@ export function CommandDeck({
           action.intent === 'browser.open_url') &&
         action.parameters.url
       ) {
+        const targetBrowser = action.parameters.preferredBrowser || preferences.preferredBrowser;
         if (companion.connected && companion.authenticated && companion.automationEnabled) {
           try {
             const wfType =
@@ -577,7 +814,7 @@ export function CommandDeck({
               query: action.parameters.query,
               url: action.parameters.url,
               requiresPlayback: action.parameters.requiresPlayback,
-              preferredBrowser: preferences.preferredBrowser,
+              preferredBrowser: targetBrowser,
             });
             onAddActivity({
               category: 'automation',
@@ -655,6 +892,7 @@ export function CommandDeck({
     [
       companion.authenticated,
       companion.automationEnabled,
+      companion.configuredApps?.length,
       companion.connected,
       hostMetrics,
       macMetrics,
@@ -678,7 +916,7 @@ export function CommandDeck({
       setVoiceNotice(null);
       clearTransientTimer();
       setVoiceState('processing');
-      setStatusDetail('Interpreting command');
+      setStatusDetail(`Heard: "${trimmed.slice(0, 38)}${trimmed.length > 38 ? '…' : ''}"`);
 
       onAddConversation({
         id: `op_${Date.now()}`,
@@ -697,6 +935,7 @@ export function CommandDeck({
             assistantName: preferences.assistantName,
             preferredBrowser: preferences.preferredBrowser,
             companionConnected: companion.connected && companion.authenticated,
+            customApps: companion.customApps || [],
             history: conversation
               .filter((c) => c.role === 'operator' || c.role === 'assistant')
               .slice(-6)
@@ -729,8 +968,10 @@ export function CommandDeck({
       }
     },
     [
+      clearTransientTimer,
       companion.authenticated,
       companion.connected,
+      companion.customApps,
       conversation,
       executeResolvedAction,
       onAddActivity,
@@ -738,6 +979,7 @@ export function CommandDeck({
       preferences.assistantName,
       preferences.operatorName,
       preferences.preferredBrowser,
+      triggerTransientState,
     ],
   );
 
@@ -1374,14 +1616,20 @@ export function CommandDeck({
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 pt-1 border-t border-emerald-500/12">
               <div className="flex items-center gap-2">
-                {browserTelemetry?.online ? (
+                {(macMetrics?.network ? macMetrics.network.connected : browserTelemetry?.online) ? (
                   <Wifi className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <WifiOff className="h-3.5 w-3.5 text-rose-400" />
                 )}
                 <span>
-                  Network: {browserTelemetry?.online ? 'Online' : 'Offline'}
-                  {browserTelemetry?.effectiveType ? ` (${browserTelemetry.effectiveType.toUpperCase()})` : ''}
+                  Network:{' '}
+                  {macMetrics?.network
+                    ? macMetrics.network.connected
+                      ? `Online (${macMetrics.network.interfaces.map((i) => i.name).slice(0, 2).join(', ')})`
+                      : 'Offline'
+                    : browserTelemetry?.online
+                      ? `Online${browserTelemetry?.effectiveType ? ` (${browserTelemetry.effectiveType.toUpperCase()})` : ''}`
+                      : 'Offline'}
                 </span>
               </div>
               <span className="font-mono tabular-nums">

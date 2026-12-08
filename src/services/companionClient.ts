@@ -1,6 +1,9 @@
 import type {
   ActivityEvent,
+  CompanionAppEntry,
+  CompanionPermissionItem,
   CompanionStatus,
+  FileOperationType,
   HostSystemMetrics,
   PreferredBrowser,
 } from '../shared/types';
@@ -86,23 +89,39 @@ export async function probeCompanion(baseUrl: string): Promise<CompanionStatus> 
     const capData = await parseJsonResponse<{
       authenticated: boolean;
       automationEnabled: boolean;
+      version?: string;
       platform: string;
       hostname: string;
       playwrightAvailable: boolean;
       allowlistedApps: string[];
+      configuredApps?: CompanionAppEntry[];
+      customApps?: CompanionAppEntry[];
       approvedProjects: Array<{ id: string; label: string; path: string }>;
+      approvedDirectories?: Array<{ id: string; label: string; path: string; exists: boolean }>;
+      permissions?: CompanionPermissionItem[];
+      lastSuccess?: {
+        title: string;
+        detail: string;
+        timestamp: string;
+        category: string;
+      } | null;
     }>(capRes, `Companion returned status ${capRes.status}`);
 
     return {
       connected: true,
       authenticated: Boolean(capData.authenticated),
       automationEnabled: Boolean(capData.automationEnabled),
-      version: statusData.version,
+      version: capData.version || statusData.version,
       platform: capData.platform,
       hostname: capData.hostname,
       playwrightAvailable: capData.playwrightAvailable,
       allowlistedApps: capData.allowlistedApps,
+      configuredApps: capData.configuredApps,
+      customApps: capData.customApps,
       approvedProjects: capData.approvedProjects,
+      approvedDirectories: capData.approvedDirectories,
+      permissions: capData.permissions,
+      lastSuccess: capData.lastSuccess ?? null,
     };
   } catch {
     return {
@@ -138,16 +157,19 @@ export async function fetchCompanionMetrics(baseUrl: string): Promise<HostSystem
   return parseJsonResponse<HostSystemMetrics>(res, 'Unable to fetch Mac metrics');
 }
 
-export async function fetchCompanionAudit(baseUrl: string): Promise<ActivityEvent[]> {
+export async function fetchCompanionAudit(baseUrl: string): Promise<{
+  events: ActivityEvent[];
+  lastSuccess?: CompanionStatus['lastSuccess'];
+}> {
   const res = await fetch(`${normalizeUrl(baseUrl)}/audit`, {
     headers: authHeaders(),
     signal: AbortSignal.timeout(2500),
   });
-  const data = await parseJsonResponse<{ events?: ActivityEvent[] }>(
-    res,
-    'Unable to read companion audit log',
-  );
-  return data.events || [];
+  const data = await parseJsonResponse<{
+    events?: ActivityEvent[];
+    lastSuccess?: CompanionStatus['lastSuccess'];
+  }>(res, 'Unable to read companion audit log');
+  return { events: data.events || [], lastSuccess: data.lastSuccess ?? null };
 }
 
 export async function launchCompanionApp(
@@ -164,6 +186,36 @@ export async function launchCompanionApp(
     'Application launch failed',
   );
   return { summary: data.summary || `Launched ${application}.` };
+}
+
+export async function addCompanionCustomApp(
+  baseUrl: string,
+  payload: { label: string; macApp: string },
+): Promise<{ app: CompanionAppEntry; configuredApps: CompanionAppEntry[] }> {
+  const res = await fetch(`${normalizeUrl(baseUrl)}/apps/custom`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ app: CompanionAppEntry; configuredApps: CompanionAppEntry[] }>(
+    res,
+    'Unable to add custom macOS application',
+  );
+}
+
+export async function removeCompanionCustomApp(
+  baseUrl: string,
+  id: string,
+): Promise<{ removedId: string; configuredApps: CompanionAppEntry[] }> {
+  const res = await fetch(`${normalizeUrl(baseUrl)}/apps/custom`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+    body: JSON.stringify({ id }),
+  });
+  return parseJsonResponse<{ removedId: string; configuredApps: CompanionAppEntry[] }>(
+    res,
+    'Unable to remove custom macOS application',
+  );
 }
 
 export async function openCompanionProject(
@@ -207,5 +259,41 @@ export async function runCompanionBrowserWorkflow(
     summary: data.summary || 'Browser workflow executed.',
     url: data.url,
     mode: data.mode,
+  };
+}
+
+export async function runCompanionFileOperation(
+  baseUrl: string,
+  payload: {
+    operation: FileOperationType;
+    targetPath?: string;
+    query?: string;
+    directory?: string;
+    openWith?: 'finder' | 'vscode' | 'terminal' | 'default';
+    content?: string;
+    authorized?: boolean;
+  },
+): Promise<{
+  summary: string;
+  path?: string;
+  content?: string;
+  matches?: Array<{ name: string; path: string; type: 'file' | 'directory' }>;
+}> {
+  const res = await fetch(`${normalizeUrl(baseUrl)}/files/operation`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{
+    summary?: string;
+    path?: string;
+    content?: string;
+    matches?: Array<{ name: string; path: string; type: 'file' | 'directory' }>;
+  }>(res, 'File operation failed');
+  return {
+    summary: data.summary || 'File operation executed.',
+    path: data.path,
+    content: data.content,
+    matches: data.matches,
   };
 }
