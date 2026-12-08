@@ -135,6 +135,7 @@ export function speakText(
   >,
   callbacks?: {
     onStart?: () => void;
+    onBoundary?: () => void;
     onEnd?: () => void;
     onError?: () => void;
   },
@@ -164,6 +165,7 @@ export function speakText(
   utterance.pitch = Math.min(1.4, Math.max(0.7, prefs.voicePitch || 1.0));
 
   utterance.onstart = () => callbacks?.onStart?.();
+  utterance.onboundary = () => callbacks?.onBoundary?.();
   utterance.onend = () => callbacks?.onEnd?.();
   utterance.onerror = () => callbacks?.onError?.();
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AppWindow,
+  ArrowDown,
   ArrowUpRight,
   Battery,
   BatteryCharging,
@@ -47,7 +48,7 @@ import {
   formatBytes,
   formatUptime,
 } from '../services/telemetry';
-import { VoiceWaveform } from './VoiceWaveform';
+import { VoiceWaveform, type JarvisVisualState } from './VoiceWaveform';
 import { resolvePreferredVoice, speakText } from '../services/voiceEngine';
 
 interface SpeechRecognitionResultEvent {
@@ -109,10 +110,13 @@ export function CommandDeck({
   const [browserTelemetry, setBrowserTelemetry] = useState<BrowserTelemetry | null>(null);
 
   const [commandText, setCommandText] = useState('');
-  const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'processing' | 'speaking'>('idle');
+  const [voiceState, setVoiceState] = useState<JarvisVisualState>('idle');
   const [audioLevel, setAudioLevel] = useState(0);
+  const [speechPulse, setSpeechPulse] = useState(0);
+  const [statusDetail, setStatusDetail] = useState<string | undefined>(undefined);
   const [micPermission, setMicPermission] = useState<'ready' | 'granted' | 'denied' | 'unsupported'>('ready');
-  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [voiceNotice, setVoiceNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [pendingAction, setPendingAction] = useState<{
     action: CommandAction;
     reply: string;
@@ -122,12 +126,40 @@ export function CommandDeck({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number>(0);
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const prevConvLengthRef = useRef(conversation.length);
+  const hasInitializedScrollRef = useRef(false);
+  const transientTimerRef = useRef<number | null>(null);
+  const manualStopRef = useRef(false);
+  const recognitionErrorRef = useRef(false);
+
   const [activeVoiceLabel, setActiveVoiceLabel] = useState<string>(() => {
     const resolved = resolvePreferredVoice(preferences);
     if (preferences.voiceName) return resolved?.name || preferences.voiceName;
     return resolved ? `${resolved.name} (Auto)` : 'System Default';
   });
+
+  const clearTransientTimer = useCallback(() => {
+    if (transientTimerRef.current !== null) {
+      window.clearTimeout(transientTimerRef.current);
+      transientTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerTransientState = useCallback(
+    (target: 'success' | 'error', detail?: string, durationMs = 1700) => {
+      clearTransientTimer();
+      setVoiceState(target);
+      setStatusDetail(detail);
+      transientTimerRef.current = window.setTimeout(() => {
+        setVoiceState((prev) => (prev === target ? 'idle' : prev));
+        setStatusDetail(undefined);
+        transientTimerRef.current = null;
+      }, durationMs);
+    },
+    [clearTransientTimer],
+  );
 
   useEffect(() => {
     const refreshVoiceLabel = () => {
@@ -160,9 +192,66 @@ export function CommandDeck({
     return () => clearInterval(timer);
   }, []);
 
+  // Scroll ONLY the independent chat container (never outer page/window),
+  // and only when already near the bottom or immediately after the operator sends a message.
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [conversation.length]);
+    const el = chatScrollRef.current;
+    if (!el) return;
+
+    if (!hasInitializedScrollRef.current) {
+      hasInitializedScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      prevConvLengthRef.current = conversation.length;
+      return;
+    }
+
+    if (conversation.length > prevConvLengthRef.current) {
+      const latest = conversation[conversation.length - 1];
+      const shouldAutoScroll = latest?.role === 'operator' || isNearBottomRef.current;
+      if (shouldAutoScroll) {
+        const reduceMotion =
+          typeof window !== 'undefined' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        el.scrollTo({
+          top: el.scrollHeight,
+          behavior: reduceMotion ? 'auto' : 'smooth',
+        });
+        setShowJumpToLatest(false);
+      } else {
+        setShowJumpToLatest(true);
+      }
+    } else if (conversation.length < prevConvLengthRef.current) {
+      setShowJumpToLatest(false);
+      isNearBottomRef.current = true;
+    }
+
+    prevConvLengthRef.current = conversation.length;
+  }, [conversation]);
+
+  const handleChatScroll = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 72;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom && showJumpToLatest) {
+      setShowJumpToLatest(false);
+    }
+  };
+
+  const jumpToLatestMessages = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: reduceMotion ? 'auto' : 'smooth',
+    });
+    isNearBottomRef.current = true;
+    setShowJumpToLatest(false);
+  };
 
   const refreshTelemetry = useCallback(async () => {
     try {
@@ -214,40 +303,90 @@ export function CommandDeck({
 
   useEffect(() => {
     return () => {
+      clearTransientTimer();
       stopAudioMeter();
       recognitionRef.current?.stop();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, [stopAudioMeter]);
+  }, [clearTransientTimer, stopAudioMeter]);
 
   const speakReply = useCallback(
-    (text: string) => {
+    (
+      text: string,
+      outcome: 'success' | 'error' = 'success',
+      outcomeDetail?: string,
+    ) => {
+      clearTransientTimer();
+      manualStopRef.current = false;
+
       if (!preferences.voiceEnabled) {
+        triggerTransientState(
+          outcome,
+          outcomeDetail,
+          outcome === 'error' ? 2400 : 1500,
+        );
         return;
       }
-      speakText(text, preferences, {
-        onStart: () => setVoiceState('speaking'),
-        onEnd: () => setVoiceState('idle'),
-        onError: () => setVoiceState('idle'),
+
+      const result = speakText(text, preferences, {
+        onStart: () => {
+          setVoiceState('speaking');
+          setStatusDetail(activeVoiceLabel);
+        },
+        onBoundary: () => {
+          setSpeechPulse(Date.now());
+        },
+        onEnd: () => {
+          if (manualStopRef.current) {
+            manualStopRef.current = false;
+            setVoiceState('idle');
+            setStatusDetail(undefined);
+            return;
+          }
+          triggerTransientState(
+            outcome,
+            outcomeDetail,
+            outcome === 'error' ? 2400 : 1400,
+          );
+        },
+        onError: () => {
+          if (manualStopRef.current) {
+            manualStopRef.current = false;
+            setVoiceState('idle');
+            setStatusDetail(undefined);
+            return;
+          }
+          triggerTransientState('error', 'Audio output interrupted', 2200);
+        },
       });
+
+      if (!result.started) {
+        triggerTransientState(
+          outcome,
+          outcomeDetail,
+          outcome === 'error' ? 2400 : 1500,
+        );
+      }
     },
     [
-      preferences.voiceEnabled,
-      preferences.voiceName,
-      preferences.voiceRate,
-      preferences.voicePitch,
-      preferences.voiceGenderPreference,
+      activeVoiceLabel,
+      clearTransientTimer,
+      preferences,
+      triggerTransientState,
     ],
   );
 
-  const stopSpeaking = () => {
+  const stopSpeaking = useCallback(() => {
+    manualStopRef.current = true;
+    clearTransientTimer();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
     setVoiceState('idle');
-  };
+    setStatusDetail(undefined);
+  }, [clearTransientTimer]);
 
   const executeResolvedAction = useCallback(
     async (action: CommandAction, assistantReply: string, skipConfirmation = false) => {
@@ -371,7 +510,8 @@ export function CommandDeck({
             intent: action.intent,
             actionResult: { status: 'failed', summary: 'Local Companion authorization required.' },
           });
-          speakReply(msg);
+          setVoiceNotice({ kind: 'error', text: msg });
+          speakReply(msg, 'error', 'Companion unavailable');
           return;
         }
 
@@ -394,7 +534,7 @@ export function CommandDeck({
             intent: action.intent,
             actionResult: { status: 'completed', summary: res.summary },
           });
-          speakReply(res.summary);
+          speakReply(res.summary, 'success', res.summary);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : 'Application launch failed.';
           onAddActivity({
@@ -411,7 +551,8 @@ export function CommandDeck({
             intent: action.intent,
             actionResult: { status: 'failed', summary: errMsg },
           });
-          speakReply(errMsg);
+          setVoiceNotice({ kind: 'error', text: errMsg });
+          speakReply(errMsg, 'error', 'Launch failed');
         }
         return;
       }
@@ -534,7 +675,9 @@ export function CommandDeck({
 
       setCommandText('');
       setVoiceNotice(null);
+      clearTransientTimer();
       setVoiceState('processing');
+      setStatusDetail('Interpreting command');
 
       onAddConversation({
         id: `op_${Date.now()}`,
@@ -565,11 +708,9 @@ export function CommandDeck({
           throw new Error(data.error || 'Command interpretation failed.');
         }
 
-        setVoiceState('idle');
         await executeResolvedAction(data.action, data.reply);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Unable to reach command server.';
-        setVoiceState('idle');
         onAddActivity({
           category: 'command',
           title: 'Command Failed',
@@ -582,6 +723,8 @@ export function CommandDeck({
           text: errMsg,
           timestamp: new Date().toISOString(),
         });
+        setVoiceNotice({ kind: 'error', text: errMsg });
+        triggerTransientState('error', 'Command failed', 2600);
       }
     },
     [
@@ -598,15 +741,24 @@ export function CommandDeck({
   );
 
   const toggleMicrophone = async () => {
+    clearTransientTimer();
     if (voiceState === 'listening') {
       recognitionRef.current?.stop();
       stopAudioMeter();
       setVoiceState('idle');
+      setStatusDetail(undefined);
       return;
     }
 
+    if (voiceState === 'speaking') {
+      stopSpeaking();
+    }
+
     if (!preferences.voiceEnabled) {
-      setVoiceNotice('Voice interaction is turned off in Settings.');
+      setVoiceNotice({
+        kind: 'info',
+        text: 'Voice interaction is currently turned off in Voice Settings.',
+      });
       return;
     }
 
@@ -618,9 +770,11 @@ export function CommandDeck({
 
     if (!SpeechRec) {
       setMicPermission('unsupported');
-      setVoiceNotice(
-        'Speech recognition is not supported in this browser. Use Chrome, Edge, or Safari, or type commands directly.',
-      );
+      setVoiceNotice({
+        kind: 'error',
+        text: 'Speech recognition is not supported in this browser. Use Chrome, Edge, or Safari, or type commands below.',
+      });
+      triggerTransientState('error', 'Speech recognition unsupported', 2500);
       return;
     }
 
@@ -654,7 +808,11 @@ export function CommandDeck({
       levelRafRef.current = requestAnimationFrame(updateLevel);
     } catch {
       setMicPermission('denied');
-      setVoiceNotice('Microphone access was denied or unavailable. Check browser permissions.');
+      setVoiceNotice({
+        kind: 'error',
+        text: 'Microphone access was denied or unavailable. Check browser permissions.',
+      });
+      triggerTransientState('error', 'Microphone denied', 2600);
       return;
     }
 
@@ -662,6 +820,7 @@ export function CommandDeck({
     recognition.continuous = false;
     recognition.interimResults = true;
     recognition.lang = 'en-US';
+    recognitionErrorRef.current = false;
 
     let finalTranscript = '';
     recognition.onresult = (event) => {
@@ -678,21 +837,30 @@ export function CommandDeck({
     };
 
     recognition.onerror = (ev) => {
-      setVoiceNotice(`Speech recognition notice: ${ev.error}`);
+      recognitionErrorRef.current = true;
       stopAudioMeter();
-      setVoiceState('idle');
+      const friendly =
+        ev.error === 'no-speech'
+          ? 'No speech detected. Try speaking closer to your microphone.'
+          : `Speech recognition error: ${ev.error}`;
+      setVoiceNotice({ kind: 'error', text: friendly });
+      triggerTransientState('error', ev.error, 2500);
     };
 
     recognition.onend = () => {
       stopAudioMeter();
-      setVoiceState('idle');
       if (finalTranscript.trim()) {
         void submitCommand(finalTranscript.trim());
+      } else if (!recognitionErrorRef.current) {
+        setVoiceState('idle');
+        setStatusDetail(undefined);
       }
+      recognitionErrorRef.current = false;
     };
 
     recognitionRef.current = recognition;
     setVoiceState('listening');
+    setStatusDetail('Live audio input');
     recognition.start();
   };
 
@@ -793,15 +961,25 @@ export function CommandDeck({
       {/* Primary Two-Column Cyberdeck Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* B. Voice Assistant — JARVIS */}
-        <section className={`${cardCls} xl:col-span-7 p-5 md:p-6 flex flex-col gap-5`}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-500/12 pb-4">
-            <div>
+        <section className={`${cardCls} xl:col-span-7 p-5 md:p-6 flex flex-col gap-4 h-[min(650px,84dvh)] min-h-[480px]`}>
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-emerald-500/12 pb-3.5">
+            <div className="min-w-0">
               <h2 className="font-display text-lg font-semibold">
                 {preferences.assistantName} · Voice &amp; Command Interface
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className="text-xs text-slate-400 mt-0.5 truncate">
                 State:{' '}
-                <span className="font-mono text-emerald-400 capitalize">{voiceState}</span>
+                <span
+                  className={`font-mono capitalize ${
+                    voiceState === 'error'
+                      ? 'text-rose-400'
+                      : voiceState === 'speaking'
+                        ? 'text-cyan-400'
+                        : 'text-emerald-400'
+                  }`}
+                >
+                  {voiceState}
+                </span>
                 <span aria-hidden="true"> · </span>
                 Microphone: <span className="font-mono capitalize">{micPermission}</span>
                 <span aria-hidden="true"> · </span>
@@ -843,7 +1021,7 @@ export function CommandDeck({
               </button>
               <button
                 type="button"
-                onClick={toggleMicrophone}
+                onClick={() => void toggleMicrophone()}
                 className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                   voiceState === 'listening'
                     ? 'bg-rose-500/20 border border-rose-500/40 text-rose-300 hover:bg-rose-500/30'
@@ -865,18 +1043,50 @@ export function CommandDeck({
             </div>
           </div>
 
-          <div className={`${subSurfaceCls} px-4 py-3`}>
-            <VoiceWaveform state={voiceState} audioLevel={audioLevel} />
+          <div
+            className={`shrink-0 ${subSurfaceCls} px-3.5 py-2.5 transition-colors duration-200 ${
+              voiceState === 'error'
+                ? 'border-rose-500/40'
+                : voiceState === 'speaking'
+                  ? 'border-cyan-500/35'
+                  : voiceState === 'listening' || voiceState === 'success'
+                    ? 'border-emerald-400/45'
+                    : ''
+            }`}
+          >
+            <VoiceWaveform
+              state={voiceState}
+              audioLevel={audioLevel}
+              speechPulse={speechPulse}
+              statusDetail={statusDetail}
+              isLight={isLight}
+              onToggleMic={() => void toggleMicrophone()}
+              onStopSpeaking={stopSpeaking}
+            />
           </div>
 
           {voiceNotice && (
-            <div className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3.5 py-2.5">
-              {voiceNotice}
+            <div
+              role={voiceNotice.kind === 'error' ? 'alert' : 'status'}
+              className={`shrink-0 text-xs rounded-lg px-3.5 py-2 border flex items-center justify-between gap-2 ${
+                voiceNotice.kind === 'error'
+                  ? 'text-rose-200 bg-rose-500/10 border-rose-500/30'
+                  : 'text-amber-300 bg-amber-500/10 border-amber-500/25'
+              }`}
+            >
+              <span>{voiceNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setVoiceNotice(null)}
+                className="text-[11px] opacity-75 hover:opacity-100 shrink-0"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
           {pendingAction && (
-            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-4 space-y-3">
+            <div className="shrink-0 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2.5">
               <div className="flex items-start gap-2.5">
                 <ShieldAlert className="h-4 w-4 text-amber-400 mt-0.5 shrink-0" />
                 <div className="space-y-1 text-xs">
@@ -920,122 +1130,140 @@ export function CommandDeck({
             </div>
           )}
 
-          {/* Conversation History */}
-          <div className={`${subSurfaceCls} p-4 h-[310px] overflow-y-auto space-y-3`}>
-            {conversation.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center px-4 space-y-2">
-                <Volume2 className="h-6 w-6 text-emerald-400/70" />
-                <p className="text-sm font-medium">
-                  {preferences.assistantName} is standing by, {preferences.operatorName}.
-                </p>
-                <p className="text-xs text-slate-400 max-w-md">
-                  Click Activate Mic to speak a command, or type below. Try &ldquo;Open YouTube and play Taarak Mehta&rdquo; or &ldquo;Open VS Code&rdquo;.
-                </p>
-              </div>
-            ) : (
-              conversation.map((entry) => (
-                <div
-                  key={entry.id}
-                  className={`flex flex-col gap-1 ${
-                    entry.role === 'operator' ? 'items-end' : 'items-start'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 text-[11px] text-slate-500">
-                    <span className="font-medium text-slate-400">
-                      {entry.role === 'operator'
-                        ? preferences.operatorName
-                        : entry.role === 'assistant'
-                          ? preferences.assistantName
-                          : 'System'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
-                      {new Date(entry.timestamp).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                    {entry.intent && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono text-emerald-400/80">{entry.intent}</span>
-                      </>
-                    )}
-                  </div>
+          {/* Independently Scrollable Conversation History */}
+          <div className={`relative flex-1 min-h-0 ${subSurfaceCls} overflow-hidden flex flex-col`}>
+            <div
+              ref={chatScrollRef}
+              onScroll={handleChatScroll}
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-3.5"
+            >
+              {conversation.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center px-4 space-y-2">
+                  <Volume2 className="h-6 w-6 text-emerald-400/70" />
+                  <p className="text-sm font-medium">
+                    {preferences.assistantName} is standing by, {preferences.operatorName}.
+                  </p>
+                  <p className="text-xs text-slate-400 max-w-md">
+                    Click the energy orb above to speak a command, or type below. Try &ldquo;Open YouTube and play Taarak Mehta&rdquo; or &ldquo;Open VS Code&rdquo;.
+                  </p>
+                </div>
+              ) : (
+                conversation.map((entry) => (
                   <div
-                    className={`max-w-[90%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed ${
-                      entry.role === 'operator'
-                        ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-50'
-                        : entry.role === 'system'
-                          ? 'bg-rose-500/10 border border-rose-500/25 text-rose-200'
-                          : isLight
-                            ? 'bg-white border border-slate-200 text-slate-800'
-                            : 'bg-[#121A17] border border-emerald-500/15 text-slate-100'
+                    key={entry.id}
+                    className={`sppy-msg-enter flex flex-col gap-1 ${
+                      entry.role === 'operator' ? 'items-end' : 'items-start'
                     }`}
                   >
-                    <p>{entry.text}</p>
-                    {entry.actionResult?.externalUrl && (
-                      <a
-                        href={entry.actionResult.externalUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-cyan-400 hover:text-cyan-300 underline underline-offset-4"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>{entry.actionResult.externalLabel || 'Open Resource'}</span>
-                      </a>
-                    )}
+                    <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                      <span className="font-medium text-slate-400">
+                        {entry.role === 'operator'
+                          ? preferences.operatorName
+                          : entry.role === 'assistant'
+                            ? preferences.assistantName
+                            : 'System'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {new Date(entry.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                      {entry.intent && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono text-emerald-400/80">{entry.intent}</span>
+                        </>
+                      )}
+                    </div>
+                    <div
+                      className={`max-w-[90%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed ${
+                        entry.role === 'operator'
+                          ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-50'
+                          : entry.role === 'system'
+                            ? 'bg-rose-500/10 border border-rose-500/25 text-rose-200'
+                            : isLight
+                              ? 'bg-white border border-slate-200 text-slate-800'
+                              : 'bg-[#121A17] border border-emerald-500/15 text-slate-100'
+                      }`}
+                    >
+                      <p className="whitespace-pre-wrap">{entry.text}</p>
+                      {entry.actionResult?.externalUrl && (
+                        <a
+                          href={entry.actionResult.externalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-cyan-400 hover:text-cyan-300 underline underline-offset-4"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>{entry.actionResult.externalLabel || 'Open Resource'}</span>
+                        </a>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))
+                ))
+              )}
+            </div>
+
+            {showJumpToLatest && (
+              <button
+                type="button"
+                onClick={jumpToLatestMessages}
+                className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-500 text-[#05110B] text-xs font-semibold shadow-md hover:bg-emerald-400 transition-colors"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                Latest message
+              </button>
             )}
-            <div ref={transcriptEndRef} />
           </div>
 
-          {/* Command Text Input Fallback + Prompt Chips */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitCommand(commandText);
-            }}
-            className="flex gap-2.5"
-          >
-            <input
-              type="text"
-              value={commandText}
-              onChange={(e) => setCommandText(e.target.value)}
-              placeholder={`Ask ${preferences.assistantName} or issue a command...`}
-              className={`flex-1 rounded-lg px-4 py-2.5 text-sm border focus:outline-none focus:border-emerald-400 ${
-                isLight
-                  ? 'bg-slate-50 border-slate-300 text-slate-900'
-                  : 'bg-[#080C0A] border-emerald-500/20 text-white placeholder:text-slate-500'
-              }`}
-            />
-            <button
-              type="submit"
-              disabled={!commandText.trim() || voiceState === 'processing'}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-500 text-[#05110B] font-semibold text-sm hover:bg-emerald-400 transition-colors disabled:opacity-40 whitespace-nowrap"
+          {/* Permanently Visible Bottom Input + Prompt Chips */}
+          <div className="shrink-0 space-y-2.5 pt-0.5">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitCommand(commandText);
+              }}
+              className="flex gap-2.5"
             >
-              <Send className="h-4 w-4" />
-              Send
-            </button>
-          </form>
-
-          <div className="flex flex-wrap gap-2">
-            {SAMPLE_PROMPTS.map((sample) => (
-              <button
-                key={sample}
-                type="button"
-                onClick={() => void submitCommand(sample)}
-                className={`text-xs px-3 py-1.5 rounded-md border transition-colors ${
+              <input
+                type="text"
+                value={commandText}
+                onChange={(e) => setCommandText(e.target.value)}
+                placeholder={`Ask ${preferences.assistantName} or issue a command...`}
+                className={`flex-1 min-w-0 rounded-lg px-4 py-2.5 text-sm border transition-colors focus:outline-none focus:border-emerald-400 ${
                   isLight
-                    ? 'bg-slate-100 border-slate-200 text-slate-700 hover:border-emerald-500'
-                    : 'bg-[#080C0A] border-emerald-500/15 text-slate-300 hover:border-emerald-400/50 hover:text-emerald-300'
+                    ? 'bg-slate-50 border-slate-300 text-slate-900'
+                    : 'bg-[#080C0A] border-emerald-500/20 text-white placeholder:text-slate-500'
                 }`}
+              />
+              <button
+                type="submit"
+                disabled={!commandText.trim() || voiceState === 'processing'}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-500 text-[#05110B] font-semibold text-sm hover:bg-emerald-400 transition-colors disabled:opacity-40 whitespace-nowrap shrink-0"
               >
-                {sample}
+                <Send className="h-4 w-4" />
+                Send
               </button>
-            ))}
+            </form>
+
+            <div className="flex flex-wrap gap-2">
+              {SAMPLE_PROMPTS.map((sample) => (
+                <button
+                  key={sample}
+                  type="button"
+                  onClick={() => void submitCommand(sample)}
+                  className={`text-xs px-3 py-1.5 rounded-md border transition-colors whitespace-nowrap ${
+                    isLight
+                      ? 'bg-slate-100 border-slate-200 text-slate-700 hover:border-emerald-500'
+                      : 'bg-[#080C0A] border-emerald-500/15 text-slate-300 hover:border-emerald-400/50 hover:text-emerald-300'
+                  }`}
+                >
+                  {sample}
+                </button>
+              ))}
+            </div>
           </div>
         </section>
 
