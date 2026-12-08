@@ -49,16 +49,15 @@ Open `http://localhost:3000`.
 
 ### Starting the macOS Local Companion
 
-On your MacBook in a separate terminal:
+Make sure your local SPPY-OS directory (for example `~/Projects/SPPY`) includes the `companion/` folder from this repository, then run in a separate Mac Terminal:
 
 ```bash
-cd companion
-# Optional: enable Playwright YouTube search + playback automation
-npm install playwright
-npx playwright install chromium
-
-npm start
+cd companion && npm install && npm start
 ```
+
+Optional extras:
+- Set `LOCAL_AGENT_SECRET` (at least 16 characters) in `.env` or `companion/.env` to use a fixed Bearer pairing secret instead of the auto-generated `companion/.companion-token`.
+- Run `cd companion && npx playwright install chromium` to enable automated YouTube video playback in Playwright.
 
 Copy the **Pairing Token** printed in the companion terminal and paste it inside **SPPY-OS → Local Companion**.
 

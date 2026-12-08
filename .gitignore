@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 .sppy-runtime-config.json
+.companion-token
+companion/approved-projects.json

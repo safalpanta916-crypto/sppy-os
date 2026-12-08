@@ -17,6 +17,7 @@ import {
   fetchCompanionAudit,
   hasCompanionToken,
   launchCompanionApp,
+  openCompanionProject,
   setCompanionTokenInMemory,
   toggleCompanionAutomation,
 } from '../services/companionClient';
@@ -148,8 +149,22 @@ export function LocalCompanionView({
     }
   };
 
+  const handleOpenProject = async (
+    projectId: string,
+    openWith: 'vscode' | 'finder' | 'terminal',
+  ) => {
+    setFeedback(null);
+    try {
+      const res = await openCompanionProject(preferences.companionUrl, projectId, openWith);
+      setFeedback(res.summary);
+      await loadAudit();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to open project folder.');
+    }
+  };
+
   const copyCommand = async () => {
-    await navigator.clipboard.writeText('cd companion && npm start');
+    await navigator.clipboard.writeText('cd companion && npm install && npm start');
     setCopiedCmd(true);
     setTimeout(() => setCopiedCmd(false), 1800);
   };
@@ -298,7 +313,7 @@ export function LocalCompanionView({
           <div className={`${subCls} p-3.5 flex items-center justify-between gap-3`}>
             <div className="flex items-center gap-2.5 min-w-0">
               <Terminal className="h-4 w-4 text-emerald-400 shrink-0" />
-              <code className="text-xs text-emerald-300 truncate">cd companion && npm start</code>
+              <code className="text-xs text-emerald-300 truncate">cd companion &amp;&amp; npm install &amp;&amp; npm start</code>
             </div>
             <button
               type="button"
@@ -309,6 +324,9 @@ export function LocalCompanionView({
               <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
             </button>
           </div>
+          <p className="text-[11px] text-slate-400">
+            Run from your local SPPY-OS project root (e.g. <code className="text-slate-300">~/Projects/SPPY</code>). If your local folder does not yet have <code className="text-slate-300">companion/</code>, pull or export the latest SPPY-OS project archive first.
+          </p>
 
           <div className="space-y-2.5">
             <p className="text-xs font-medium text-slate-300">
@@ -354,6 +372,42 @@ export function LocalCompanionView({
               </div>
             ))}
           </div>
+
+          {companion.authenticated && companion.approvedProjects && companion.approvedProjects.length > 0 && (
+            <div className="pt-3 border-t border-emerald-500/12 space-y-2">
+              <p className="text-xs font-medium text-slate-300">Configured Project Directories</p>
+              {companion.approvedProjects.map((proj) => (
+                <div
+                  key={proj.id}
+                  className={`${subCls} p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium truncate">{proj.label}</p>
+                    <p className="text-[11px] font-mono text-slate-500 truncate">{proj.path}</p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={!companion.automationEnabled}
+                      onClick={() => void handleOpenProject(proj.id, 'vscode')}
+                      className="text-[11px] font-medium text-emerald-400 hover:text-emerald-300 disabled:opacity-30"
+                    >
+                      VS Code
+                    </button>
+                    <span className="text-slate-600">·</span>
+                    <button
+                      type="button"
+                      disabled={!companion.automationEnabled}
+                      onClick={() => void handleOpenProject(proj.id, 'finder')}
+                      className="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 disabled:opacity-30"
+                    >
+                      Finder
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className={`${cardCls} lg:col-span-7 p-6 space-y-4`}>

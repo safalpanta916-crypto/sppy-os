@@ -161,6 +161,21 @@ export async function launchCompanionApp(
   return { summary: data.summary || `Launched ${application}.` };
 }
 
+export async function openCompanionProject(
+  baseUrl: string,
+  projectId: string,
+  openWith: 'vscode' | 'finder' | 'terminal' = 'vscode',
+): Promise<{ summary: string; path?: string }> {
+  const res = await fetch(`${normalizeUrl(baseUrl)}/projects/open`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ projectId, openWith }),
+  });
+  const data = (await res.json()) as { summary?: string; path?: string; error?: string };
+  if (!res.ok) throw new Error(data.error || 'Unable to open project folder.');
+  return { summary: data.summary || 'Opened project folder.', path: data.path };
+}
+
 export async function runCompanionBrowserWorkflow(
   baseUrl: string,
   payload: {
