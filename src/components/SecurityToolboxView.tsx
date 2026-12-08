@@ -17,6 +17,7 @@ import type {
   DomainInspectionResult,
   UserPreferences,
 } from '../shared/types';
+import { parseJsonResponse } from '../services/apiClient';
 
 interface SecurityToolboxViewProps {
   preferences: UserPreferences;
@@ -128,8 +129,13 @@ export function SecurityToolboxView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ip: ipInput.trim() || undefined }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'IP lookup failed.');
+      const data = await parseJsonResponse<{
+        ip: string;
+        scope: string;
+        note?: string;
+        reverseHostnames: string[];
+        rdap?: { name?: string; country?: string; cidr?: string };
+      }>(res, 'IP lookup failed');
       setIpResult(data);
       onAddActivity({
         category: 'security',
@@ -155,8 +161,7 @@ export function SecurityToolboxView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain: dnsDomain.trim() }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'DNS lookup failed.');
+      const data = await parseJsonResponse<DnsLookupResult>(res, 'DNS lookup failed');
       setDnsResult(data);
       onAddActivity({
         category: 'security',
@@ -185,8 +190,10 @@ export function SecurityToolboxView({
           authorized: inspectAuthorized,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Domain inspection failed.');
+      const data = await parseJsonResponse<DomainInspectionResult>(
+        res,
+        'Domain inspection failed',
+      );
       setInspectResult(data);
       onAddActivity({
         category: 'security',

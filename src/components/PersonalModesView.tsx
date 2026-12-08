@@ -24,6 +24,7 @@ import type {
   UserPreferences,
 } from '../shared/types';
 import { launchCompanionApp } from '../services/companionClient';
+import { parseJsonResponse } from '../services/apiClient';
 
 interface PersonalModesViewProps {
   activeMode: PersonalMode;
@@ -193,8 +194,12 @@ export function PersonalModesView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: researchQuery.trim() }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Research request failed.');
+      const data = await parseJsonResponse<{
+        summary: string;
+        keyPoints: string[];
+        sources: Array<{ title: string; url: string }>;
+        configured: boolean;
+      }>(res, 'Research request failed');
       setResearchResult(data);
     } catch (err) {
       setResearchError(err instanceof Error ? err.message : 'Research request failed.');

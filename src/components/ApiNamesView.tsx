@@ -15,6 +15,7 @@ import type {
   IntelligenceStatus,
   UserPreferences,
 } from '../shared/types';
+import { parseJsonResponse } from '../services/apiClient';
 import { DEFAULT_API_NAMING } from '../services/preferences';
 
 interface ApiNamesViewProps {
@@ -114,13 +115,12 @@ export function ApiNamesView({
   useEffect(() => {
     let active = true;
     fetch('/api/config/api-names')
-      .then(async (res) => {
-        if (!res.ok) throw new Error('Unable to load server API configuration.');
-        return (await res.json()) as {
+      .then((res) =>
+        parseJsonResponse<{
           apiNaming: ApiNamingConfig;
           intelligence: IntelligenceStatus;
-        };
-      })
+        }>(res, 'Unable to load server API configuration'),
+      )
       .then((data) => {
         if (!active || !data.apiNaming) return;
         const cloned = cloneConfig(data.apiNaming);
@@ -239,14 +239,14 @@ export function ApiNamesView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalizedDraft),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonResponse<{
         ok?: boolean;
         apiNaming?: ApiNamingConfig;
         intelligence?: IntelligenceStatus;
         error?: string;
-      };
-      if (!res.ok || !data.apiNaming) {
-        throw new Error(data.error || 'Failed to save configuration on the backend.');
+      }>(res, 'Failed to save configuration on the backend');
+      if (!data.apiNaming) {
+        throw new Error('Backend returned an incomplete configuration response.');
       }
 
       const persisted = cloneConfig(data.apiNaming);

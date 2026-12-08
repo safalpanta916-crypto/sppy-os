@@ -72,9 +72,15 @@ npm run build
 npm start
 ```
 
-### Deployment Notes
+### Deployment Notes (Vercel & Cloud Hosts)
 
-- Deploying the SPPY-OS web application to a cloud host (e.g., Cloud Run, Railway, Render, or Node host) serves the Command Deck, Personal Modes, Security Toolbox, and server-side Intelligence Core endpoints.
+- **Vercel Deployment**: SPPY-OS includes `vercel.json` and a unified serverless API handler (`api/index.ts` → `server/app.ts`) so `/api/*` routes (including `/api/command/interpret`, `/api/health`, `/api/system/metrics`, `/api/config/api-names`, and `/api/security/*`) execute alongside the static `dist/` Vite bundle.
+- In Vercel Project Settings:
+  - **Root Directory**: `.` (repository root)
+  - **Framework Preset**: `Vite`
+  - **Build Command**: `npm run build`
+  - **Output Directory**: `dist`
+  - **Environment Variables**: set `GEMINI_API_KEY` (required for Intelligence Core reasoning), and optionally `AI_PROVIDER` (`gemini`), `AI_MODEL` (`gemini-4-hydrogen`), and `APP_URL` (`https://<your-domain>`). Do **not** set `LOCAL_AGENT_SECRET` on Vercel—that secret belongs exclusively on your Mac for the local companion.
 - Hosting the website does **not** automatically grant remote control over your MacBook. To use macOS app launching and local browser automation, run `companion/server.mjs` locally on your MacBook and authorize the required macOS permissions in **System Settings → Privacy & Security** (`Automation`, `Accessibility`, `Microphone`, `Files and Folders`).
 
 ---

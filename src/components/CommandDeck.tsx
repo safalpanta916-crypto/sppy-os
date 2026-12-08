@@ -50,6 +50,7 @@ import {
 } from '../services/telemetry';
 import { VoiceWaveform, type JarvisVisualState } from './VoiceWaveform';
 import { resolvePreferredVoice, speakText } from '../services/voiceEngine';
+import { parseJsonResponse } from '../services/apiClient';
 
 interface SpeechRecognitionResultEvent {
   results: {
@@ -703,10 +704,10 @@ export function CommandDeck({
           }),
         });
 
-        const data = (await res.json()) as InterpretResponse & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || 'Command interpretation failed.');
-        }
+        const data = await parseJsonResponse<InterpretResponse>(
+          res,
+          'Command interpretation failed',
+        );
 
         await executeResolvedAction(data.action, data.reply);
       } catch (err) {

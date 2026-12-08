@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI, Type } from '@google/genai';
 import type {
@@ -19,7 +20,9 @@ interface ProviderConfig {
   model: string;
 }
 
-const RUNTIME_CONFIG_PATH = path.resolve(process.cwd(), '.sppy-runtime-config.json');
+const RUNTIME_CONFIG_PATH = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'sppy-runtime-config.json')
+  : path.resolve(process.cwd(), '.sppy-runtime-config.json');
 
 const DEFAULT_SERVER_API_ENTRIES: ApiNamedEntry[] = [
   {
@@ -202,7 +205,11 @@ export function validateAndSaveApiNaming(payload: unknown): ApiNamingConfig {
     entries: sanitizedEntries,
   };
 
-  fs.writeFileSync(RUNTIME_CONFIG_PATH, JSON.stringify(nextConfig, null, 2), { mode: 0o600 });
+  try {
+    fs.writeFileSync(RUNTIME_CONFIG_PATH, JSON.stringify(nextConfig, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.warn('Unable to persist runtime API config to disk; keeping active in memory:', err);
+  }
   runtimeApiNaming = nextConfig;
   return nextConfig;
 }

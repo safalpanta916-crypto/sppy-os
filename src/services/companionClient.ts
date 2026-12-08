@@ -4,6 +4,7 @@ import type {
   HostSystemMetrics,
   PreferredBrowser,
 } from '../shared/types';
+import { parseJsonResponse } from './apiClient';
 
 // Hold companion Bearer token strictly in memory during the active session
 let inMemoryCompanionToken = '';
@@ -46,13 +47,13 @@ export async function probeCompanion(baseUrl: string): Promise<CompanionStatus> 
         lastError: `Companion returned status ${statusRes.status}`,
       };
     }
-    const statusData = (await statusRes.json()) as {
+    const statusData = await parseJsonResponse<{
       version?: string;
       platform?: string;
       hostname?: string;
       automationEnabled?: boolean;
       playwrightAvailable?: boolean;
-    };
+    }>(statusRes, `Companion returned status ${statusRes.status}`);
 
     if (!inMemoryCompanionToken) {
       return {
@@ -82,7 +83,7 @@ export async function probeCompanion(baseUrl: string): Promise<CompanionStatus> 
       };
     }
 
-    const capData = (await capRes.json()) as {
+    const capData = await parseJsonResponse<{
       authenticated: boolean;
       automationEnabled: boolean;
       platform: string;
@@ -90,7 +91,7 @@ export async function probeCompanion(baseUrl: string): Promise<CompanionStatus> 
       playwrightAvailable: boolean;
       allowlistedApps: string[];
       approvedProjects: Array<{ id: string; label: string; path: string }>;
-    };
+    }>(capRes, `Companion returned status ${capRes.status}`);
 
     return {
       connected: true,
@@ -122,8 +123,10 @@ export async function toggleCompanionAutomation(
     headers: authHeaders(),
     body: JSON.stringify({ enabled }),
   });
-  const data = (await res.json()) as { automationEnabled?: boolean; error?: string };
-  if (!res.ok) throw new Error(data.error || 'Failed to update companion automation state.');
+  const data = await parseJsonResponse<{ automationEnabled?: boolean }>(
+    res,
+    'Failed to update companion automation state',
+  );
   return { automationEnabled: Boolean(data.automationEnabled) };
 }
 
@@ -132,9 +135,7 @@ export async function fetchCompanionMetrics(baseUrl: string): Promise<HostSystem
     headers: authHeaders(),
     signal: AbortSignal.timeout(3000),
   });
-  const data = (await res.json()) as HostSystemMetrics & { error?: string };
-  if (!res.ok) throw new Error(data.error || 'Unable to fetch Mac metrics.');
-  return data;
+  return parseJsonResponse<HostSystemMetrics>(res, 'Unable to fetch Mac metrics');
 }
 
 export async function fetchCompanionAudit(baseUrl: string): Promise<ActivityEvent[]> {
@@ -142,8 +143,10 @@ export async function fetchCompanionAudit(baseUrl: string): Promise<ActivityEven
     headers: authHeaders(),
     signal: AbortSignal.timeout(2500),
   });
-  const data = (await res.json()) as { events?: ActivityEvent[]; error?: string };
-  if (!res.ok) throw new Error(data.error || 'Unable to read companion audit log.');
+  const data = await parseJsonResponse<{ events?: ActivityEvent[] }>(
+    res,
+    'Unable to read companion audit log',
+  );
   return data.events || [];
 }
 
@@ -156,8 +159,10 @@ export async function launchCompanionApp(
     headers: authHeaders(),
     body: JSON.stringify({ application }),
   });
-  const data = (await res.json()) as { summary?: string; error?: string };
-  if (!res.ok) throw new Error(data.error || 'Application launch failed.');
+  const data = await parseJsonResponse<{ summary?: string }>(
+    res,
+    'Application launch failed',
+  );
   return { summary: data.summary || `Launched ${application}.` };
 }
 
@@ -171,8 +176,10 @@ export async function openCompanionProject(
     headers: authHeaders(),
     body: JSON.stringify({ projectId, openWith }),
   });
-  const data = (await res.json()) as { summary?: string; path?: string; error?: string };
-  if (!res.ok) throw new Error(data.error || 'Unable to open project folder.');
+  const data = await parseJsonResponse<{ summary?: string; path?: string }>(
+    res,
+    'Unable to open project folder',
+  );
   return { summary: data.summary || 'Opened project folder.', path: data.path };
 }
 
@@ -191,13 +198,11 @@ export async function runCompanionBrowserWorkflow(
     headers: authHeaders(),
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as {
+  const data = await parseJsonResponse<{
     summary?: string;
     url?: string;
     mode?: string;
-    error?: string;
-  };
-  if (!res.ok) throw new Error(data.error || 'Browser workflow failed.');
+  }>(res, 'Browser workflow failed');
   return {
     summary: data.summary || 'Browser workflow executed.',
     url: data.url,

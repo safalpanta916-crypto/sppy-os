@@ -1,4 +1,5 @@
 import type { BrowserTelemetry, HostSystemMetrics } from '../shared/types';
+import { parseJsonResponse } from './apiClient';
 
 interface NavigatorBattery {
   level: number;
@@ -48,10 +49,7 @@ export async function collectBrowserTelemetry(): Promise<BrowserTelemetry> {
 
 export async function fetchHostServerMetrics(): Promise<HostSystemMetrics> {
   const res = await fetch('/api/system/metrics');
-  if (!res.ok) {
-    throw new Error('Failed to load host server telemetry.');
-  }
-  return (await res.json()) as HostSystemMetrics;
+  return parseJsonResponse<HostSystemMetrics>(res, 'Failed to load host server telemetry');
 }
 
 export function formatBytes(bytes?: number): string {

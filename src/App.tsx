@@ -21,6 +21,7 @@ import {
   savePreferences,
 } from './services/preferences';
 import { probeCompanion } from './services/companionClient';
+import { parseJsonResponse } from './services/apiClient';
 import { ApiNamesView } from './components/ApiNamesView';
 import { BootScreen } from './components/BootScreen';
 import { CommandDeck } from './components/CommandDeck';
@@ -73,8 +74,13 @@ export default function App() {
 
   useEffect(() => {
     fetch('/api/config/api-names')
-      .then((res) => res.json())
-      .then((data: { apiNaming?: ApiNamingConfig; intelligence?: IntelligenceStatus }) => {
+      .then((res) =>
+        parseJsonResponse<{ apiNaming?: ApiNamingConfig; intelligence?: IntelligenceStatus }>(
+          res,
+          'Failed to load API configuration',
+        ),
+      )
+      .then((data) => {
         if (data.intelligence) setIntelligenceStatus(data.intelligence);
         if (data.apiNaming) {
           setPreferences((prev) => {
